@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.next/
+*.tsbuildinfo
+.env*
+# Database files created by tests, benchmarks or local runs
+data/
+*.seg
+*.sst
+tmp/
