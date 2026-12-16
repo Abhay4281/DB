@@ -3,3 +3,4 @@
 *.log binary
 *.seg binary
 *.sst binary
+*.pdf binary
