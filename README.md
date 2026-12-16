@@ -41,6 +41,7 @@ Every significant decision is recorded as an ADR in [`docs/adr`](docs/adr).
 | [0002](docs/adr/0002-buffer-keys-and-values.md)          | Keys and values are Buffers                                |
 | [0003](docs/adr/0003-log-structured-hash-index-first.md) | Start with append-only log + hash index                    |
 | [0004](docs/adr/0004-engine-api.md)                      | Engine public API (async, KV.open, copies, limits, errors) |
+| [0005](docs/adr/0005-append-only-log-format.md)          | Append-only log: record format, fsync policy, write queue  |
 
 ## Project journal
 

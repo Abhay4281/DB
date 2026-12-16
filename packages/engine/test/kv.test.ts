@@ -8,18 +8,20 @@ import {
   MAX_VALUE_SIZE,
   ValueTooLargeError,
 } from "../src/index.js";
-
-const b = (s: string): Buffer => Buffer.from(s);
+import { b, makeTempDir, removeDir } from "./helpers.js";
 
 describe("KV", () => {
+  let dir: string;
   let db: KV;
 
   beforeEach(async () => {
-    db = await KV.open("test-dir");
+    dir = await makeTempDir();
+    db = await KV.open(dir, { sync: "none" });
   });
 
   afterEach(async () => {
     await db.close();
+    await removeDir(dir);
   });
 
   describe("get / set", () => {
