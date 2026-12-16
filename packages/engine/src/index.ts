@@ -1,2 +1,9 @@
-// Stage 1 starts here: you design the engine's public API.
-export const ENGINE_VERSION = "0.0.0";
+export { KV } from "./kv.js";
+export { MAX_KEY_SIZE, MAX_VALUE_SIZE } from "./limits.js";
+export {
+  KVError,
+  InvalidKeyError,
+  ValueTooLargeError,
+  DatabaseClosedError,
+  type KVErrorCode,
+} from "./errors.js";
