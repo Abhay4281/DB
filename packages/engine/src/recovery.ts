@@ -1,12 +1,22 @@
 import type { FileHandle } from "node:fs/promises";
 import { CorruptionError } from "./errors.js";
 import { isZeroRange, readExactly } from "./io.js";
-import { type KeyDir, mapKey } from "./keydir.js";
-import { HEADER_SIZE, RecordType, decodeHeader, expectedCrc } from "./record.js";
+import { HEADER_SIZE, type RecordType, decodeHeader, expectedCrc } from "./record.js";
+
+/** One valid record found while replaying a segment. */
+export interface LogRecord {
+  type: RecordType;
+  /** A view into a Buffer made for this record only. Copy it if you keep it. */
+  key: Buffer;
+  /** Where the record starts. */
+  offset: number;
+  valueOffset: number;
+  valueSize: number;
+  /** The whole record, header included. */
+  size: number;
+}
 
 export interface ReplayResult {
-  /** The rebuilt index. */
-  index: KeyDir;
   /** Where the last good record ends. Everything from here on must be cut off. */
   validEnd: number;
   /** The file's size before recovery. */
@@ -15,25 +25,19 @@ export interface ReplayResult {
 
 /** What was found at one offset of the log. */
 type Step =
-  | {
-      kind: "record";
-      type: RecordType;
-      key: Buffer;
-      valueOffset: number;
-      valueSize: number;
-      size: number;
-    }
-  | { kind: "damaged"; reason: string; restStartsAt: number };
+  { kind: "record"; record: LogRecord } | { kind: "damaged"; reason: string; restStartsAt: number };
 
 /**
- * Reads the whole log and rebuilds the index (ADR-0006).
- * A damaged record at the end of the file is a torn write from a crash: replay stops there and
- * reports `validEnd`, so the caller can truncate. A damaged record followed by real data means
- * acknowledged data was damaged: that is reported as CorruptionError.
+ * Reads one segment from start to end and calls `onRecord` for every valid record, in order
+ * (ADR-0006). A damaged record at the end of the file is a torn write from a crash: replay
+ * stops there and reports `validEnd`, so the caller can truncate. A damaged record followed by
+ * real data means acknowledged data was damaged: that is reported as CorruptionError.
  */
-export async function replayLog(file: FileHandle): Promise<ReplayResult> {
+export async function replaySegment(
+  file: FileHandle,
+  onRecord: (record: LogRecord) => void,
+): Promise<ReplayResult> {
   const { size } = await file.stat();
-  const index: KeyDir = new Map();
   const header = Buffer.alloc(HEADER_SIZE);
   let offset = 0;
 
@@ -43,20 +47,15 @@ export async function replayLog(file: FileHandle): Promise<ReplayResult> {
     if (step.kind === "damaged") {
       // Torn tail only if nothing but zero bytes (or nothing at all) follows the damage.
       if (await isZeroRange(file, step.restStartsAt, size)) {
-        return { index, validEnd: offset, fileSize: size };
+        return { validEnd: offset, fileSize: size };
       }
       throw new CorruptionError(`${step.reason} at offset ${offset}, followed by more data`);
     }
 
-    const k = mapKey(step.key);
-    if (step.type === RecordType.Set) {
-      index.set(k, { valueOffset: step.valueOffset, valueSize: step.valueSize });
-    } else {
-      index.delete(k);
-    }
-    offset += step.size;
+    onRecord(step.record);
+    offset += step.record.size;
   }
-  return { index, validEnd: size, fileSize: size };
+  return { validEnd: size, fileSize: size };
 }
 
 /** Reads the record at `offset`, or describes how it is damaged. */
@@ -95,10 +94,13 @@ async function readStep(
 
   return {
     kind: "record",
-    type,
-    key: body.subarray(0, keyLength),
-    valueOffset: offset + HEADER_SIZE + keyLength,
-    valueSize: valueLength,
-    size: recordSize,
+    record: {
+      type,
+      key: body.subarray(0, keyLength),
+      offset,
+      valueOffset: offset + HEADER_SIZE + keyLength,
+      valueSize: valueLength,
+      size: recordSize,
+    },
   };
 }

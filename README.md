@@ -35,14 +35,15 @@ replication.
 
 Every significant decision is recorded as an ADR in [`docs/adr`](docs/adr).
 
-| ADR                                                      | Decision                                                        |
-| -------------------------------------------------------- | --------------------------------------------------------------- |
-| [0001](docs/adr/0001-pnpm-monorepo.md)                   | pnpm workspaces monorepo                                        |
-| [0002](docs/adr/0002-buffer-keys-and-values.md)          | Keys and values are Buffers                                     |
-| [0003](docs/adr/0003-log-structured-hash-index-first.md) | Start with append-only log + hash index                         |
-| [0004](docs/adr/0004-engine-api.md)                      | Engine public API (async, KV.open, copies, limits, errors)      |
-| [0005](docs/adr/0005-append-only-log-format.md)          | Append-only log: record format, fsync policy, write queue       |
-| [0006](docs/adr/0006-crash-recovery.md)                  | Crash recovery: torn-tail truncation, verified reads, dir fsync |
+| ADR                                                      | Decision                                                         |
+| -------------------------------------------------------- | ---------------------------------------------------------------- |
+| [0001](docs/adr/0001-pnpm-monorepo.md)                   | pnpm workspaces monorepo                                         |
+| [0002](docs/adr/0002-buffer-keys-and-values.md)          | Keys and values are Buffers                                      |
+| [0003](docs/adr/0003-log-structured-hash-index-first.md) | Start with append-only log + hash index                          |
+| [0004](docs/adr/0004-engine-api.md)                      | Engine public API (async, KV.open, copies, limits, errors)       |
+| [0005](docs/adr/0005-append-only-log-format.md)          | Append-only log: record format, fsync policy, write queue        |
+| [0006](docs/adr/0006-crash-recovery.md)                  | Crash recovery: torn-tail truncation, verified reads, dir fsync  |
+| [0007](docs/adr/0007-segments-and-compaction.md)         | Segments and compaction: crash-safe swap, compare-and-swap index |
 
 ## Project journal
 

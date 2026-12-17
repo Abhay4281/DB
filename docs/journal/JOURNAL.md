@@ -15,19 +15,19 @@ each stage together with their answers.
 - The journal is updated at the end of every stage. The PDF is generated from
   `docs/journal/JOURNAL.md` with `pnpm journal:pdf`.
 
-| Stage | Title                      | Status          |
-| ----- | -------------------------- | --------------- |
-| 0     | Planning, tooling and CI   | **Done**        |
-| 1     | Engine API (in-memory)     | **Done**        |
-| 2     | Append-only log            | **Done**        |
-| 3     | Crash recovery             | **Done**        |
-| 4     | Segments and compaction    | **In progress** |
-| 5     | TCP server and protocol    | Not started     |
-| 6     | CLI                        | Not started     |
-| 7     | Metrics and benchmarks     | Not started     |
-| 8     | Dashboard                  | Not started     |
-| 9     | Docker and CI hardening    | Not started     |
-| E1–E6 | Extras (TTL → replication) | Not started     |
+| Stage | Title                      | Status      |
+| ----- | -------------------------- | ----------- |
+| 0     | Planning, tooling and CI   | **Done**    |
+| 1     | Engine API (in-memory)     | **Done**    |
+| 2     | Append-only log            | **Done**    |
+| 3     | Crash recovery             | **Done**    |
+| 4     | Segments and compaction    | **Done**    |
+| 5     | TCP server and protocol    | Not started |
+| 6     | CLI                        | Not started |
+| 7     | Metrics and benchmarks     | Not started |
+| 8     | Dashboard                  | Not started |
+| 9     | Docker and CI hardening    | Not started |
+| E1–E6 | Extras (TTL → replication) | Not started |
 
 <div class="page-break"></div>
 
@@ -2723,3 +2723,1832 @@ _Model answer (written by the mentor: rephrase it in your own words before an in
 **How to go further:** a virtual machine whose power is cut, Linux's `dm-flakey` (a disk that
 drops writes on demand), or research tools such as ALICE and CrashMonkey that replay every possible
 crash state of a file system.
+
+<div class="page-break"></div>
+
+# 7. Stage 4 — Segments and compaction
+
+**Status:** Done (17 Dec 2026). 85 / 85 tests, `pnpm check` green. Questions answered with model
+answers.
+
+## Goal
+
+Stop the log from growing forever. Split it into **segments**, and **compact** old segments by
+copying only the live data into new files and deleting the old ones, while reads and writes carry
+on, and without ever losing data, even if the process crashes in the middle of compaction.
+
+## Concepts
+
+### 1. The problem: dead data
+
+Every overwrite and every delete leaves the previous record in the file, unreachable. Set one key
+a million times and the log holds a million records, of which one is **live**. Three costs grow
+with the dead data:
+
+- **Disk space** ("space amplification": bytes on disk ÷ bytes of live data).
+- **Start-up time:** `open()` replays every record, dead or alive (Q2.2).
+- **Recovery work** for anything that scans the log.
+
+### 2. Segments
+
+Instead of one endless file, the log is a series of numbered files:
+
+```
+000001.log   000002.log   000003.log   000004.log  <- active: new records go here
+[ immutable, never written again ]
+```
+
+- Only the **active** segment is written. When it reaches a size limit, it is closed for writing
+  and a new active segment starts. This is called **rolling** the segment.
+- Older segments are **immutable**: never changed again. That's what makes compaction safe to run
+  alongside writes: nobody else is touching those files.
+- The index entry gains a **segment id**: `key -> { segment, valueOffset, valueSize }`.
+- `open()` replays the segments **in order**, oldest first, so later records still win.
+
+### 3. Compaction (Bitcask calls it "merge")
+
+1. Pick immutable segments to compact.
+2. Read every record in them. Keep a record only if it is **live**: the index still points at
+   exactly that record. Everything else is dead (overwritten later, or deleted).
+3. Write the live records into a new segment file.
+4. Switch the index to point at the new file, then delete the old files.
+
+**Tombstones need care.** A tombstone hides older values of its key. It may be dropped only when
+**no older copy of the key can come back**: if compaction drops the tombstone but an older segment
+holding the key's value survives, the deleted key **reappears**. This "resurrection" bug is a
+classic.
+
+### 4. Crash safety: the swap must be atomic
+
+A crash can happen at any point of compaction. The rules that make this safe:
+
+- Write the new file under a **temporary name**, `fsync` it, and only then give it its real name
+  with `rename()`. On every major OS, renaming over an existing file is **atomic**: other
+  processes see the old file or the new file, never half of each. Then `fsync` the directory so
+  the rename itself is durable (Linux).
+- **Leftover temporary files** after a crash are simply deleted by `open()`.
+- **Surviving old files must not change the answer.** After the swap, the old segments are
+  deleted. If a crash stops the deletion half-way, the surviving old files plus the new one must
+  still replay to the right answer, including deleted keys staying deleted. ("What building it
+  taught us" below shows the first plan for this had a hole.)
+
+### 5. Compaction while the database is in use
+
+- **Writes** keep going to the active segment, which compaction never touches.
+- But a key can be **overwritten while compaction is copying it**. When compaction finishes, it must
+  update the index **only if the entry still points at the old location** ("compare and swap").
+  Otherwise the newer value would be replaced by the stale copy.
+- **Reads** may be in the middle of reading an old segment when compaction wants to delete it. On
+  Linux, deleting an open file is fine: the data stays readable until the last handle closes. On
+  **Windows, deleting a file that is open fails** unless it was opened with special flags. So old
+  files may only be closed and deleted after in-flight reads have finished.
+
+### 6. Hint files (Bitcask)
+
+When compaction writes a new segment, it can also write a small **hint file** next to it: for
+each record, just the key, the offset and the size, without the value. On start-up, `open()`
+reads the hint file instead of the segment, so it never reads values at all. This is Bitcask's
+answer to Q2.2's slow start-up.
+
+## Decisions made
+
+Decided 17 Dec 2026, recorded in full in ADR-0007.
+
+| #   | Question        | Decision                                                                                                       |
+| --- | --------------- | -------------------------------------------------------------------------------------------------------------- |
+| 1   | Segment size    | Option `maxSegmentBytes`, default 64 MiB; a record never straddles two segments                                |
+| 2   | Trigger         | Explicit `db.compact()`, plus `db.stats()` showing live and dead bytes per segment                             |
+| 3   | Crash-safe swap | Compact all immutable segments into a temp file, rename it over the newest input, delete the rest oldest-first |
+| 4   | Concurrency     | Copy alongside reads and writes; swap inside the write queue with compare-and-swap                             |
+| 5   | Hint files      | Deferred to Stage 7, to be measured with benchmarks                                                            |
+
+**Correction found while building it.** The first plan dropped every tombstone and relied on
+deleting old files oldest-first. That misses a tombstone in the **newest** input, which the
+rename destroys. The fix: keep a tombstone when an older input still holds its key. With that,
+any set of surviving old files gives the right answer. See "What building it taught us" below and
+ADR-0007.
+
+## Code walkthrough
+
+The reference code for every file, with the reasoning behind it. Build order: `keydir.ts` →
+`segments.ts` → `recovery.ts` → `compaction.ts` → `kv.ts` → `index.ts`. `errors.ts`, `crc32.ts`,
+`limits.ts`, `record.ts` and `io.ts` don't change.
+
+| File                | New or changed | Purpose                                                                 |
+| ------------------- | -------------- | ----------------------------------------------------------------------- |
+| `src/keydir.ts`     | Changed        | Index entries gain a `segment` id; entries are never changed in place   |
+| `src/segments.ts`   | New            | The `Segment` type, file names, listing, creating and opening segments  |
+| `src/recovery.ts`   | Changed        | `replaySegment` reports each record to a callback instead of an index   |
+| `src/compaction.ts` | New            | Step 1 of compaction: find what must survive and copy it to a temp file |
+| `src/kv.ts`         | Changed        | Many segments, rolling, `stats()`, `compact()` and the swap             |
+| `src/index.ts`      | Changed        | Exports the new types                                                   |
+
+### File 1: `keydir.ts` (changed)
+
+**Why.** With many files, "where is the value" needs one more coordinate: which file.
+
+```ts
+/** Where a key's current value lives: which segment file, and where in it. */
+export interface IndexEntry {
+  /** The id of the segment file (1 for 000001.log). */
+  segment: number;
+  valueOffset: number;
+  valueSize: number;
+}
+
+/**
+ * The in-memory index ("keydir"): key -> where its value is.
+ * Entries are never changed in place, only replaced with a new object. Compaction relies on
+ * that: "is this still the same entry object?" tells it whether a key changed while it copied.
+ */
+export type KeyDir = Map<string, IndexEntry>;
+
+/** Turns a key into a Map-friendly string: one character per byte, lossless. */
+export function mapKey(key: Buffer): string {
+  return key.toString("latin1");
+}
+```
+
+**What changed**
+
+- `IndexEntry` gains `segment`, the id of the file (1 for `000001.log`). An entry is now a full
+  address: file, offset, size.
+- **The comment on `KeyDir` is a rule the whole stage relies on.** Entries are **replaced**
+  (`index.set(k, newEntry)`), never edited (`entry.valueOffset = ...`). So if compaction remembers
+  the entry object it saw and later finds the _same object_ (`===`) in the index, the key has not
+  changed in between. That object identity is the compare-and-swap test in `kv.ts`. If any code
+  ever edited an entry in place, that test would silently stop working.
+
+### File 2: `segments.ts` (new)
+
+**Why.** Everything about "a log file with an id" in one place: what it's called, how to find
+them all, and how to open or create one. `kv.ts` and `compaction.ts` both use it.
+
+```ts
+import { open as openFile, readdir, type FileHandle } from "node:fs/promises";
+import path from "node:path";
+import { fsyncDirectory } from "./io.js";
+
+/** One log file. Only the newest (the "active" segment) is ever appended to. */
+export interface Segment {
+  readonly id: number;
+  readonly file: FileHandle;
+  /** Bytes of valid records in the file; for the active segment, where the next one goes. */
+  size: number;
+}
+
+/** The file compaction writes before renaming it into place. `open()` deletes leftovers. */
+export const COMPACTION_TEMP_FILE = "compact.tmp";
+
+const SEGMENT_FILE = /^(\d+)\.log$/;
+
+/** 1 -> "000001.log". Padded so the files also sort by id in a directory listing. */
+export function segmentFileName(id: number): string {
+  return `${String(id).padStart(6, "0")}.log`;
+}
+
+/** The ids of every segment file in `dir`, oldest first. Other files are ignored. */
+export async function listSegmentIds(dir: string): Promise<number[]> {
+  const ids: number[] = [];
+  for (const name of await readdir(dir)) {
+    const match = SEGMENT_FILE.exec(name);
+    if (match?.[1] !== undefined) ids.push(Number(match[1]));
+  }
+  // Sort numerically: readdir() promises no order, and "1000000" < "999999" as strings.
+  return ids.sort((a, b) => a - b);
+}
+
+/**
+ * Creates a new, empty segment for appending and makes its name durable.
+ * "ax+" fails if the file already exists, so an existing segment is never reused by mistake.
+ */
+export async function createSegment(dir: string, id: number): Promise<Segment> {
+  const file = await openFile(path.join(dir, segmentFileName(id)), "ax+");
+  try {
+    await fsyncDirectory(dir);
+  } catch (err) {
+    await file.close();
+    throw err;
+  }
+  return { id, file, size: 0 };
+}
+
+/** Opens an existing segment: for appending if it is the active one, otherwise read-only. */
+export async function openSegment(dir: string, id: number, active: boolean): Promise<Segment> {
+  const file = await openFile(path.join(dir, segmentFileName(id)), active ? "a+" : "r");
+  return { id, file, size: 0 }; // the size is set once replay knows where the valid data ends
+}
+```
+
+**Line by line**
+
+- **`Segment`**: an open file plus what we know about it. `id` and `file` never change
+  (`readonly`). `size` changes: the active segment grows with every write.
+- **`COMPACTION_TEMP_FILE`**: one fixed name, because only one compaction runs at a time. A fixed
+  name also makes leftovers easy to find: `open()` deletes it.
+- **`segmentFileName(id)`**: `padStart(6, "0")` makes `1` into `000001`. Stage 1's file was
+  already called `000001.log`, so an existing database is simply a database with one segment.
+  Nothing needs migrating.
+- **`listSegmentIds(dir)`**:
+  - `readdir` lists names; a **regular expression** `^(\d+)\.log$` keeps only segment files.
+    `^` and `$` anchor it to the whole name, so `notes.log.bak` or `x000001.log` don't match.
+    `\d+` (not exactly 6 digits) so that id 1,000,000 still works.
+  - `match?.[1] !== undefined`: `exec` returns `null` for no match; `[1]` is the first group in
+    parentheses, the digits. The check is also what `noUncheckedIndexedAccess` needs.
+  - **Sort numerically** with `(a, b) => a - b`. Two traps avoided: `readdir` promises **no
+    order**, and the default `sort()` compares as strings, where `"1000000" < "999999"`.
+- **`createSegment(dir, id)`**:
+  - `"ax+"` = create, fail if it exists, read and append. A new segment must never reuse an old
+    file by mistake: that would mix two segments' records.
+  - `fsyncDirectory`: a new file's **name** lives in the directory, which needs its own fsync
+    (ADR-0006). If that fails, the file handle is closed before rethrowing, so nothing leaks.
+- **`openSegment(dir, id, active)`**: the active segment is opened `"a+"` (read and append). Every
+  other segment is opened `"r"`, **read-only**: the OS itself then guarantees we never write to an
+  immutable segment. `size` starts at 0 and is set by `open()` after replay, once it knows where
+  the valid data ends.
+
+### File 3: `recovery.ts` (changed)
+
+**Why.** Stage 3's `replayLog` built the index itself. Now two different callers need to walk
+through a segment: `open()` builds the index from it, and compaction needs "the last record of
+each key", **including tombstones**, which an index doesn't keep. So replay now just **reports**
+each record to a callback, and each caller decides what to do with it.
+
+```ts
+import type { FileHandle } from "node:fs/promises";
+import { CorruptionError } from "./errors.js";
+import { isZeroRange, readExactly } from "./io.js";
+import { HEADER_SIZE, type RecordType, decodeHeader, expectedCrc } from "./record.js";
+
+/** One valid record found while replaying a segment. */
+export interface LogRecord {
+  type: RecordType;
+  /** A view into a Buffer made for this record only. Copy it if you keep it. */
+  key: Buffer;
+  /** Where the record starts. */
+  offset: number;
+  valueOffset: number;
+  valueSize: number;
+  /** The whole record, header included. */
+  size: number;
+}
+
+export interface ReplayResult {
+  /** Where the last good record ends. Everything from here on must be cut off. */
+  validEnd: number;
+  /** The file's size before recovery. */
+  fileSize: number;
+}
+
+/** What was found at one offset of the log. */
+type Step =
+  { kind: "record"; record: LogRecord } | { kind: "damaged"; reason: string; restStartsAt: number };
+
+/**
+ * Reads one segment from start to end and calls `onRecord` for every valid record, in order
+ * (ADR-0006). A damaged record at the end of the file is a torn write from a crash: replay
+ * stops there and reports `validEnd`, so the caller can truncate. A damaged record followed by
+ * real data means acknowledged data was damaged: that is reported as CorruptionError.
+ */
+export async function replaySegment(
+  file: FileHandle,
+  onRecord: (record: LogRecord) => void,
+): Promise<ReplayResult> {
+  const { size } = await file.stat();
+  const header = Buffer.alloc(HEADER_SIZE);
+  let offset = 0;
+
+  while (offset < size) {
+    const step = await readStep(file, offset, size, header);
+
+    if (step.kind === "damaged") {
+      // Torn tail only if nothing but zero bytes (or nothing at all) follows the damage.
+      if (await isZeroRange(file, step.restStartsAt, size)) {
+        return { validEnd: offset, fileSize: size };
+      }
+      throw new CorruptionError(`${step.reason} at offset ${offset}, followed by more data`);
+    }
+
+    onRecord(step.record);
+    offset += step.record.size;
+  }
+  return { validEnd: size, fileSize: size };
+}
+
+/** Reads the record at `offset`, or describes how it is damaged. */
+async function readStep(
+  file: FileHandle,
+  offset: number,
+  size: number,
+  header: Buffer,
+): Promise<Step> {
+  if (size - offset < HEADER_SIZE) {
+    return { kind: "damaged", reason: "truncated header", restStartsAt: size };
+  }
+  await readExactly(file, header, offset);
+
+  let decoded;
+  try {
+    decoded = decodeHeader(header, offset);
+  } catch (err) {
+    if (!(err instanceof CorruptionError)) throw err;
+    // The header itself is garbage, so we can't know where this record ends:
+    // the whole rest of the file, from this offset, must be zeros.
+    return { kind: "damaged", reason: "impossible header", restStartsAt: offset };
+  }
+
+  const { crc, type, keyLength, valueLength } = decoded;
+  const recordSize = HEADER_SIZE + keyLength + valueLength;
+  if (offset + recordSize > size) {
+    return { kind: "damaged", reason: "truncated record", restStartsAt: size };
+  }
+
+  const body = Buffer.alloc(keyLength + valueLength);
+  await readExactly(file, body, offset + HEADER_SIZE);
+  if (expectedCrc(header, body) !== crc) {
+    return { kind: "damaged", reason: "checksum mismatch", restStartsAt: offset + recordSize };
+  }
+
+  return {
+    kind: "record",
+    record: {
+      type,
+      key: body.subarray(0, keyLength),
+      offset,
+      valueOffset: offset + HEADER_SIZE + keyLength,
+      valueSize: valueLength,
+      size: recordSize,
+    },
+  };
+}
+```
+
+**What changed**
+
+- `replayLog(file)` became **`replaySegment(file, onRecord)`**: the caller passes a function, and
+  replay calls it once per valid record, in file order. Replay no longer knows what an index is.
+  Passing behaviour in as a function like this is the **callback** (or "visitor") pattern.
+- **`LogRecord`** is a named type for what a record is: type, key, where it starts (`offset`, new:
+  compaction copies whole records), where its value starts, and its size.
+- `ReplayResult` lost its `index` field; it only reports `validEnd` and `fileSize`.
+- `Step`'s `"record"` case now carries a `LogRecord`, instead of repeating its fields.
+- The torn-tail rule itself (`readStep`, `restStartsAt`) is **unchanged**. Which segment is allowed
+  to have a torn tail is decided by the caller, `open()`: only the newest one.
+- **The `key` is a view** (`subarray`) into `body`, which also holds the value. The comment warns:
+  if a caller keeps that Buffer, it keeps the **whole value** in memory too. `compaction.ts` turns
+  it into a string right away for this reason.
+
+### File 4: `compaction.ts` (new)
+
+**Why.** Step 1 of ADR-0007, the long part: read every immutable segment, decide what must
+survive, copy it into `compact.tmp`, fsync. It runs **alongside** reads and writes, so it is
+written to never change anything shared: it only reads the index, and returns the changes for
+`kv.ts` to apply later, inside the write queue.
+
+```ts
+import { open as openFile, rm } from "node:fs/promises";
+import { CorruptionError } from "./errors.js";
+import { readExactly, writeAll } from "./io.js";
+import { type IndexEntry, type KeyDir, mapKey } from "./keydir.js";
+import { RecordType, decodeRecord } from "./record.js";
+import { replaySegment } from "./recovery.js";
+import type { Segment } from "./segments.js";
+
+/** The last record of one key found in the input segments. */
+interface Latest {
+  segment: Segment;
+  type: RecordType;
+  offset: number;
+  size: number;
+  valueOffset: number;
+  /** True if an input segment OLDER than this record's segment also holds the key. */
+  olderCopy: boolean;
+}
+
+/** A value that compaction copied: the index entry it replaces, and the entry replacing it. */
+export interface Move {
+  key: string;
+  from: IndexEntry;
+  to: IndexEntry;
+}
+
+export interface CompactedFile {
+  /** The entries to swap into the index, if their keys did not change meanwhile. */
+  moves: Move[];
+  /** The size of the new file. */
+  size: number;
+}
+
+/**
+ * Step 1 of compaction (ADR-0007): copies what must survive from `inputs` (immutable segments,
+ * oldest first) into a new file at `tempPath`, and fsyncs it. The new file will be renamed over
+ * the newest input, so it gets that input's id, `outputId`.
+ *
+ * It runs alongside reads and writes: it only reads immutable files, and it never changes the
+ * index. It returns the index changes for the swap to apply later.
+ */
+export async function writeCompacted(
+  inputs: readonly Segment[],
+  index: KeyDir,
+  outputId: number,
+  tempPath: string,
+): Promise<CompactedFile> {
+  const latest = await findLatestRecords(inputs);
+  // Copy in file order: the input files are read front to back, and the output keeps that order.
+  const records = [...latest].sort(
+    ([, a], [, b]) => a.segment.id - b.segment.id || a.offset - b.offset,
+  );
+
+  const output = await openFile(tempPath, "w");
+  try {
+    const moves: Move[] = [];
+    let size = 0;
+    for (const [key, record] of records) {
+      let move: Move | undefined;
+      if (record.type === RecordType.Set) {
+        const entry = index.get(key);
+        // Overwritten or deleted since (by a write to a newer segment): no need to copy it.
+        if (entry?.segment !== record.segment.id || entry.valueOffset !== record.valueOffset) {
+          continue;
+        }
+        const to = {
+          segment: outputId,
+          valueOffset: size + (record.valueOffset - record.offset),
+          valueSize: entry.valueSize,
+        };
+        move = { key, from: entry, to };
+      } else if (!record.olderCopy) {
+        // A tombstone with no older copy of its key left to hide: drop it.
+        continue;
+      }
+      // Otherwise keep the tombstone. Its key has an older copy in an input that may survive
+      // a crash during step 3, and without the tombstone, the deleted key would come back.
+
+      const bytes = Buffer.alloc(record.size);
+      await readExactly(record.segment.file, bytes, record.offset);
+      decodeRecord(bytes, record.offset); // verify the checksum: never copy damaged data
+      await writeAll(output, bytes);
+      if (move) moves.push(move);
+      size += record.size;
+    }
+    await output.sync(); // the new file must be durable BEFORE it replaces anything
+    await output.close();
+    return { moves, size };
+  } catch (err) {
+    await output.close().catch(() => undefined);
+    await rm(tempPath, { force: true });
+    throw err;
+  }
+}
+
+/** Reads every input and finds the last record of each key. */
+async function findLatestRecords(inputs: readonly Segment[]): Promise<Map<string, Latest>> {
+  const latest = new Map<string, Latest>();
+  for (const segment of inputs) {
+    const { validEnd, fileSize } = await replaySegment(segment.file, (record) => {
+      const key = mapKey(record.key); // a string copy: don't keep the record's Buffer alive
+      const previous = latest.get(key);
+      latest.set(key, {
+        segment,
+        type: record.type,
+        offset: record.offset,
+        size: record.size,
+        valueOffset: record.valueOffset,
+        olderCopy:
+          previous !== undefined && (previous.segment.id < segment.id || previous.olderCopy),
+      });
+    });
+    if (validEnd !== fileSize) {
+      throw new CorruptionError(`segment ${segment.id} is damaged at offset ${validEnd}`);
+    }
+  }
+  return latest;
+}
+```
+
+**Part 1: `findLatestRecords(inputs)`**
+
+- Replays every input, oldest first, into a `Map` of key → **the last record seen**. Later
+  records overwrite earlier ones, so at the end each key maps to its newest record in the inputs.
+  Unlike the index, this map also keeps keys whose last record is a **tombstone**.
+- `olderCopy`: "does an input older than this record's segment also hold this key?" It is true if
+  there was a previous record **in an older segment**, or if the previous record already had an
+  older copy itself (the fact carries forward). Two records of a key in the **same** segment don't
+  count: they live and die together.
+- `mapKey(record.key)` makes a string copy, so the map doesn't keep each record's Buffer (and its
+  value) alive. Only small numbers are kept per key.
+- `validEnd !== fileSize` → `CorruptionError`. Inputs are immutable and were checked by `open()`,
+  so damage here means the disk changed under us. Never copy around damage.
+
+**Part 2: deciding what to copy**
+
+- Records are sorted by **(segment, offset)**: the inputs are read front to back (friendly to the
+  disk), and the output keeps the original order.
+- **A `Set` record** is copied only if the **index still points at it**. If the key was
+  overwritten or deleted since (by a write to a newer segment), the index points elsewhere or
+  nowhere, and copying would only produce dead data. If it is copied, a `Move` is recorded:
+  - `from`: the index entry object we saw (for the compare-and-swap later).
+  - `to`: the same value in the new file. `size` is where the record will start in the new file;
+    `record.valueOffset - record.offset` is how far into the record the value starts
+    (header + key). Their sum is the new `valueOffset`.
+- **A tombstone** is kept only if `olderCopy` is true. This is the rule ADR-0007's "Found during
+  implementation" section explains: a tombstone in the **newest** input is destroyed by the
+  rename, while an older input holding the key may survive a crash. Keeping the tombstone in the
+  new file means it still replays **after** any survivor, and the key stays deleted.
+  A tombstone whose key appears only in its own segment hides nothing outside that segment, so it
+  is dropped.
+
+**Part 3: copying**
+
+- The record's **raw bytes** are copied, with their CRC; nothing is re-encoded.
+- `decodeRecord(bytes, ...)` re-verifies the checksum first: data damaged on disk since `open()`
+  must not be laundered into a new file with a valid layout.
+- `"w"` creates or empties `compact.tmp`. `writeAll` appends at the file's position.
+- **`output.sync()` before returning**: the new file must be durable **before** it replaces
+  anything. Otherwise, after a power cut, the rename could survive while the data didn't, and both
+  old and new data would be lost.
+- On any error, the half-written temp file is closed and deleted, and the error is rethrown.
+  `.catch(() => undefined)` on `close()` makes sure the cleanup itself can't hide the real error.
+
+**Known cost:** one `write` call per record. Copying through a larger buffer would be faster; the
+Stage 7 benchmarks will show whether it matters.
+
+### File 5: `kv.ts` (changed)
+
+**Why.** The engine now manages many files. Five changes: `open()` replays every segment; writes
+roll to a new segment when the active one is full; `get()` reads from the right file and registers
+its read; `stats()`; and `compact()` with the swap.
+
+```ts
+import { mkdir, open as openFile, rename, rm, unlink } from "node:fs/promises";
+import path from "node:path";
+import { type CompactedFile, writeCompacted } from "./compaction.js";
+import { CorruptionError, DatabaseClosedError, StorageError } from "./errors.js";
+import { fsyncDirectory, readExactly, writeAll } from "./io.js";
+import { type IndexEntry, type KeyDir, mapKey } from "./keydir.js";
+import { validateKey, validateValue } from "./limits.js";
+import { HEADER_SIZE, RecordType, decodeRecord, encodeRecord } from "./record.js";
+import { replaySegment } from "./recovery.js";
+import {
+  COMPACTION_TEMP_FILE,
+  type Segment,
+  createSegment,
+  listSegmentIds,
+  openSegment,
+  segmentFileName,
+} from "./segments.js";
+
+const DEFAULT_MAX_SEGMENT_BYTES = 64 * 1024 * 1024;
+
+export type SyncMode = "always" | "none";
+
+export interface KVOptions {
+  /** "always" (default): fsync before each write resolves. "none": let the OS decide. */
+  sync?: SyncMode;
+  /** Start a new segment file when the active one would grow past this. Default 64 MiB. */
+  maxSegmentBytes?: number;
+}
+
+/** What `open()` had to repair after a crash. */
+export interface RecoveryReport {
+  /** Bytes of torn tail cut off the end of the newest segment (0 after a clean shutdown). */
+  truncatedBytes: number;
+}
+
+export interface SegmentStats {
+  id: number;
+  /** The file's size. */
+  bytes: number;
+  /** Bytes of records the index still points at. The rest is dead: overwritten or deleted. */
+  liveBytes: number;
+  /** True for the segment that writes go to. Compaction leaves it alone. */
+  active: boolean;
+}
+
+export interface KVStats {
+  keys: number;
+  totalBytes: number;
+  liveBytes: number;
+  /** Oldest first. */
+  segments: SegmentStats[];
+}
+
+export interface CompactionResult {
+  /** How many segment files were merged (0 if there was nothing to compact). */
+  segmentsCompacted: number;
+  bytesBefore: number;
+  bytesAfter: number;
+}
+
+export class KV {
+  readonly #dir: string;
+  readonly #sync: SyncMode;
+  readonly #maxSegmentBytes: number;
+  readonly #index: KeyDir;
+  readonly #recovery: RecoveryReport;
+  /** Every open segment by id, oldest first. */
+  readonly #segments: Map<number, Segment>;
+  /** The newest segment: the only one written to. */
+  #active: Segment;
+  /** Writes run one at a time: each one waits for this promise. */
+  #queue: Promise<unknown> = Promise.resolve();
+  /** Compactions run one at a time too. */
+  #compaction: Promise<unknown> = Promise.resolve();
+  /** Reads in progress. Compaction waits for them before it closes the files they read. */
+  readonly #reads = new Set<Promise<unknown>>();
+  /** Set when a write, fsync or compaction swap fails. After that, every write is refused. */
+  #failure: StorageError | undefined;
+  #closed = false;
+
+  private constructor(
+    dir: string,
+    options: { sync: SyncMode; maxSegmentBytes: number },
+    index: KeyDir,
+    segments: Segment[],
+    recovery: RecoveryReport,
+  ) {
+    this.#dir = dir;
+    this.#sync = options.sync;
+    this.#maxSegmentBytes = options.maxSegmentBytes;
+    this.#index = index;
+    this.#segments = new Map(segments.map((segment) => [segment.id, segment]));
+    this.#active = segments[segments.length - 1]!; // open() always passes at least one
+    this.#recovery = recovery;
+  }
+
+  /**
+   * Opens the database in `dir` (creating it if needed): deletes what a crashed compaction left
+   * behind, replays every segment oldest first, and repairs a torn tail on the newest one.
+   */
+  static async open(dir: string, options: KVOptions = {}): Promise<KV> {
+    const sync = options.sync ?? "always";
+    const maxSegmentBytes = options.maxSegmentBytes ?? DEFAULT_MAX_SEGMENT_BYTES;
+    if (!Number.isSafeInteger(maxSegmentBytes) || maxSegmentBytes < 1) {
+      throw new RangeError(`maxSegmentBytes must be a positive integer, got ${maxSegmentBytes}`);
+    }
+
+    await mkdir(dir, { recursive: true });
+    // A compaction that crashed before its rename: the old segments are all still there.
+    await rm(path.join(dir, COMPACTION_TEMP_FILE), { force: true });
+
+    const ids = await listSegmentIds(dir);
+    const segments: Segment[] = [];
+    try {
+      if (ids.length === 0) {
+        segments.push(await createSegment(dir, 1));
+      } else {
+        const newestId = ids[ids.length - 1];
+        for (const id of ids) segments.push(await openSegment(dir, id, id === newestId));
+      }
+
+      const index: KeyDir = new Map();
+      let truncatedBytes = 0;
+      for (const segment of segments) {
+        // Oldest first, so a newer record of a key replaces an older one.
+        const { validEnd, fileSize } = await replaySegment(segment.file, (record) => {
+          const k = mapKey(record.key);
+          if (record.type === RecordType.Set) {
+            index.set(k, {
+              segment: segment.id,
+              valueOffset: record.valueOffset,
+              valueSize: record.valueSize,
+            });
+          } else {
+            index.delete(k);
+          }
+        });
+
+        if (validEnd < fileSize) {
+          // Only the newest segment can have a torn tail: a segment is fsynced before the
+          // next one is created. Damage anywhere else is damage to acknowledged data.
+          if (segment !== segments[segments.length - 1]) {
+            throw new CorruptionError(
+              `${segmentFileName(segment.id)} is damaged at offset ${validEnd}, but it is not the newest segment`,
+            );
+          }
+          // Cut the torn tail off and make the cut durable BEFORE any new write is appended.
+          await truncateDurably(path.join(dir, segmentFileName(segment.id)), validEnd);
+          truncatedBytes = fileSize - validEnd;
+        }
+        segment.size = validEnd;
+      }
+      return new KV(dir, { sync, maxSegmentBytes }, index, segments, { truncatedBytes });
+    } catch (err) {
+      // Don't leak open files if opening fails.
+      await Promise.allSettled(segments.map((segment) => segment.file.close()));
+      throw err;
+    }
+  }
+
+  get dir(): string {
+    return this.#dir;
+  }
+
+  /** What `open()` repaired. */
+  get recovery(): RecoveryReport {
+    return { ...this.#recovery };
+  }
+
+  async get(key: Buffer): Promise<Buffer | undefined> {
+    this.#ensureOpen();
+    validateKey(key);
+    const k = mapKey(key);
+    const entry = this.#index.get(k);
+    if (entry === undefined) return undefined;
+    const segment = this.#segments.get(entry.segment);
+    if (segment === undefined) {
+      throw new CorruptionError(`index points at missing segment ${entry.segment}`);
+    }
+
+    // The entry and the file are looked up together, with no await in between, and the read is
+    // registered before the first await, so compaction can't close the file under it.
+    const read = readValue(segment, entry, k);
+    this.#reads.add(read);
+    try {
+      return await read;
+    } finally {
+      this.#reads.delete(read);
+    }
+  }
+
+  async set(key: Buffer, value: Buffer): Promise<void> {
+    this.#ensureOpen();
+    validateKey(key);
+    validateValue(value);
+    // Take everything we need from the caller's Buffers NOW, before any await.
+    const k = mapKey(key);
+    const record = encodeRecord(RecordType.Set, key, value);
+    const valueStart = HEADER_SIZE + key.length;
+    const valueSize = value.length;
+
+    await this.#enqueue(async () => {
+      const { segment, offset } = await this.#append(record);
+      this.#index.set(k, { segment, valueOffset: offset + valueStart, valueSize });
+    });
+  }
+
+  async delete(key: Buffer): Promise<boolean> {
+    this.#ensureOpen();
+    validateKey(key);
+    const k = mapKey(key);
+    const tombstone = encodeRecord(RecordType.Delete, key, Buffer.alloc(0));
+
+    return this.#enqueue(async () => {
+      // Checked inside the queue, so any set() queued before us has already happened.
+      if (!this.#index.has(k)) return false;
+      await this.#append(tombstone);
+      this.#index.delete(k);
+      return true;
+    });
+  }
+
+  /** How much of each segment is live. Dead bytes are what `compact()` would reclaim. */
+  stats(): KVStats {
+    this.#ensureOpen();
+    const liveBySegment = new Map<number, number>();
+    for (const [k, entry] of this.#index) {
+      // k is latin1: one character per key byte, so k.length is the key's size in bytes.
+      const recordSize = HEADER_SIZE + k.length + entry.valueSize;
+      liveBySegment.set(entry.segment, (liveBySegment.get(entry.segment) ?? 0) + recordSize);
+    }
+
+    const segments = [...this.#segments.values()].map((segment) => ({
+      id: segment.id,
+      bytes: segment.size,
+      liveBytes: liveBySegment.get(segment.id) ?? 0,
+      active: segment === this.#active,
+    }));
+    return {
+      keys: this.#index.size,
+      totalBytes: segments.reduce((sum, s) => sum + s.bytes, 0),
+      liveBytes: segments.reduce((sum, s) => sum + s.liveBytes, 0),
+      segments,
+    };
+  }
+
+  /**
+   * Merges every immutable segment into one file holding only live data (ADR-0007).
+   * Reads and writes keep working while it runs. Calls made during a compaction wait for it.
+   */
+  async compact(): Promise<CompactionResult> {
+    this.#ensureOpen();
+    const result = this.#compaction.then(() => this.#compactNow());
+    this.#compaction = result.catch(() => undefined);
+    return result;
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await this.#compaction; // let a running compaction finish
+    await this.#queue; // let writes that were already queued finish
+    await Promise.allSettled([...this.#segments.values()].map((segment) => segment.file.close()));
+  }
+
+  #ensureOpen(): void {
+    if (this.#closed) throw new DatabaseClosedError();
+  }
+
+  /** Runs `task` after every task queued before it has finished. */
+  #enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.#queue.then(task);
+    // The next task waits for this one whether it succeeds or fails.
+    this.#queue = result.catch(() => undefined);
+    return result;
+  }
+
+  /** Appends one record (and fsyncs, if configured). Returns where it was written. */
+  async #append(record: Buffer): Promise<{ segment: number; offset: number }> {
+    if (this.#failure) throw this.#failure;
+    try {
+      // Never split a record across files. An empty segment takes any record, even a huge one.
+      if (this.#active.size > 0 && this.#active.size + record.length > this.#maxSegmentBytes) {
+        await this.#roll();
+      }
+      const active = this.#active;
+      const offset = active.size;
+      await writeAll(active.file, record);
+      if (this.#sync === "always") await active.file.sync();
+      active.size += record.length;
+      return { segment: active.id, offset };
+    } catch (err) {
+      // The end of the file is now unknown, and a failed fsync can't safely be retried.
+      this.#failure = new StorageError("write failed; database is read-only until reopened", err);
+      throw this.#failure;
+    }
+  }
+
+  /** Starts a new active segment. The old one stays open for reads, and is never written again. */
+  async #roll(): Promise<void> {
+    // fsync the full segment first, even with sync: "none" (it's once per segment). Then only
+    // the newest segment can ever have a torn tail, which is what open() relies on.
+    await this.#active.file.sync();
+    const next = await createSegment(this.#dir, this.#active.id + 1);
+    this.#segments.set(next.id, next);
+    this.#active = next;
+  }
+
+  async #compactNow(): Promise<CompactionResult> {
+    if (this.#failure) throw this.#failure;
+    // The inputs are every segment except the active one, chosen now. Segments created by
+    // writes during the compaction are newer than all of them and are left alone.
+    const inputs = [...this.#segments.values()].filter((segment) => segment !== this.#active);
+    const newest = inputs[inputs.length - 1];
+    if (newest === undefined) return { segmentsCompacted: 0, bytesBefore: 0, bytesAfter: 0 };
+    const bytesBefore = inputs.reduce((sum, segment) => sum + segment.size, 0);
+    const tempPath = path.join(this.#dir, COMPACTION_TEMP_FILE);
+
+    // Step 1: copy. Runs alongside reads and writes.
+    const output = await writeCompacted(inputs, this.#index, newest.id, tempPath);
+
+    // Steps 2 and 3 run in the write queue, so no write happens in the middle of the swap.
+    await this.#enqueue(() => this.#swap(inputs, newest, output, tempPath));
+    return { segmentsCompacted: inputs.length, bytesBefore, bytesAfter: output.size };
+  }
+
+  async #swap(
+    inputs: Segment[],
+    newest: Segment,
+    output: CompactedFile,
+    tempPath: string,
+  ): Promise<void> {
+    const file = await openFile(tempPath, "r");
+    try {
+      // No await from here to the end of the loop: a get() sees either the old state or the
+      // new one, never a mix.
+      for (const segment of inputs) {
+        if (segment !== newest) this.#segments.delete(segment.id);
+      }
+      // Same id as the newest input: the file is about to be renamed to that name. Replacing an
+      // existing key keeps its place in the Map, so the Map stays in id order (oldest first).
+      this.#segments.set(newest.id, { id: newest.id, file, size: output.size });
+      for (const { key, from, to } of output.moves) {
+        // Compare-and-swap: only if the key was not overwritten or deleted while we copied.
+        if (this.#index.get(key) === from) this.#index.set(key, to);
+      }
+
+      // Reads that started before the swap may still be using the old files. Wait for them,
+      // then close the files: Windows may refuse to replace or delete a file that is open.
+      await Promise.allSettled([...this.#reads]);
+      await Promise.all(inputs.map((segment) => segment.file.close()));
+
+      // Step 2: atomically replace the newest input with the new file.
+      await rename(tempPath, path.join(this.#dir, segmentFileName(newest.id)));
+      await fsyncDirectory(this.#dir);
+      // Step 3: delete the other inputs. Thanks to the kept tombstones, a crash part-way through
+      // is safe whichever files survive (ADR-0007); oldest first is simply the natural order.
+      for (const segment of inputs) {
+        if (segment !== newest) await unlink(path.join(this.#dir, segmentFileName(segment.id)));
+      }
+      await fsyncDirectory(this.#dir);
+    } catch (err) {
+      // Memory and disk may now disagree. Reads still work; reopening repairs the rest.
+      this.#failure = new StorageError(
+        "compaction failed; database is read-only until reopened",
+        err,
+      );
+      throw this.#failure;
+    }
+  }
+}
+
+/** Reads a record and checks it is the one the index entry promises. Returns its value. */
+async function readValue(segment: Segment, entry: IndexEntry, k: string): Promise<Buffer> {
+  // k is latin1, so k.length is the key's size in bytes.
+  const recordOffset = entry.valueOffset - HEADER_SIZE - k.length;
+  const record = Buffer.alloc(HEADER_SIZE + k.length + entry.valueSize);
+  await readExactly(segment.file, record, recordOffset);
+
+  // Verify the WHOLE record (not just the value): its checksum and its key.
+  const decoded = decodeRecord(record, recordOffset);
+  if (decoded.type !== RecordType.Set || mapKey(decoded.key) !== k) {
+    throw new CorruptionError(
+      `index points at the wrong record in segment ${segment.id} at offset ${recordOffset}`,
+    );
+  }
+  // `value` is a view into `record`, a Buffer nobody else holds, so no copy is needed.
+  return decoded.value;
+}
+
+/**
+ * Cuts the file at `length` and fsyncs the cut.
+ * Uses its own read-write handle: on Windows, an append-mode handle may only add data at the end,
+ * and truncating through it fails with EPERM.
+ */
+async function truncateDurably(file: string, length: number): Promise<void> {
+  const handle = await openFile(file, "r+");
+  try {
+    await handle.truncate(length);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+```
+
+**New options and types**
+
+- `maxSegmentBytes` (default 64 MiB). Checked in `open()`: `Number.isSafeInteger` rejects `1.5`,
+  `NaN` and `Infinity`; `< 1` rejects zero and negatives. It throws `RangeError` (a built-in
+  error for "a number outside the allowed range"), not a `KVError`: it's a programming mistake by
+  the caller, not a database condition.
+- `SegmentStats`, `KVStats`, `CompactionResult`: the shapes of what `stats()` and `compact()`
+  return. They are **plain data**, ready to be sent as JSON to the Stage 8 dashboard.
+
+**New fields**
+
+- `#segments: Map<number, Segment>`: every open segment by id. A `Map` keeps insertion order,
+  and segments are always added with a higher id, so iterating it goes oldest first.
+- `#active`: the segment writes go to. Replaces Stage 3's `#file` and `#end` (now `#active.file`
+  and `#active.size`).
+- `#compaction`: a second promise chain like `#queue`, so compactions run one at a time.
+- `#reads`: the set of reads in progress (see `get`).
+
+**`open()`**
+
+1. Validate options, create the folder.
+2. **Delete `compact.tmp`** if it exists (`force: true` = no error if it doesn't). It can only be a
+   compaction that crashed before its rename, so the old segments are all still there.
+3. List segments. None → create `000001.log`. Otherwise open them all; only the newest for
+   appending.
+4. Replay each, **oldest first**, into one index. Each `Set` stores `segment: segment.id`; a
+   tombstone deletes the key, whichever segment set it.
+5. **A torn tail is accepted only on the newest segment.** Anywhere else it is a
+   `CorruptionError`. This is only sound because `#roll()` fsyncs a segment before creating the
+   next one: a crash can only ever tear the newest one.
+6. `segment.size = validEnd` for every segment.
+7. If anything fails, every segment opened so far is closed (`Promise.allSettled` closes them all
+   even if one `close` fails).
+
+**`get()`**
+
+- Looks up the entry, then the segment **by the entry's id**. A missing segment means the index
+  and the files disagree: `CorruptionError`.
+- **No `await` between looking up the entry and looking up the file.** JavaScript runs one piece
+  of code at a time and only switches at an `await`; the swap also changes the index and the
+  segment map with no `await` in between. So a `get` sees either the old entry with the old file,
+  or the new entry with the new file, never a mix.
+- `readValue(...)` is called **without** `await` first, so the read is added to `#reads` in the
+  same synchronous step, before anything else can run. The `finally` removes it when done.
+- `readValue` (a module function now) is Stage 3's verified read. It takes the key as the
+  `string` `k` (whose length is the key's size in bytes), so it doesn't need the caller's Buffer
+  at all once the read has started.
+
+**`set()`, `delete()`**: `set` stores the `segment` that `#append` returns. `delete` is unchanged.
+
+**`#append()` and `#roll()`**
+
+- Before writing: if the active segment is **not empty** and the record **wouldn't fit**, roll.
+  "Not empty" means a record bigger than `maxSegmentBytes` still gets written: it goes alone into
+  a fresh segment, instead of rolling forever. A record never straddles two files.
+- `#roll()` **fsyncs the full segment first**, even with `sync: "none"`. It costs one fsync per
+  64 MiB, and it is what lets `open()` say "only the newest segment can be torn".
+- The old active segment stays open (for reads) but is never written again.
+- The roll is inside `#append`'s `try`: if creating the next file fails, the database becomes
+  read-only, like any other failed write.
+
+**`stats()`**
+
+- Walks the index once, adding each live record's size (`HEADER_SIZE + k.length + valueSize`) to
+  its segment's total. `k.length` is the key size in bytes because `k` is a `latin1` string.
+- Everything else in a segment is dead (overwritten values and tombstones).
+- It is synchronous and O(number of keys). Fine for a dashboard refresh; Stage 7 could maintain
+  the counters incrementally instead.
+
+**`compact()` and `#compactNow()`**
+
+- `compact()` chains onto `#compaction`, exactly like `#enqueue` does for writes: a second call
+  waits for the first.
+- **Inputs = every segment except the active one, chosen once, at the start.** Segments created
+  by writes during the compaction are newer than every input, so they are left alone.
+- No inputs → return zeros, change nothing.
+- Step 1, `writeCompacted(...)`, runs **outside** the write queue: writes continue meanwhile.
+- Steps 2 and 3, `#swap(...)`, run **inside** the write queue.
+
+**`#swap()`: the delicate part**
+
+1. Open the new file (still called `compact.tmp`) for reading.
+2. **Synchronously, with no `await`:**
+   - remove the older inputs from `#segments`, and put the new file under the **newest input's
+     id**, the name it is about to get. `Map.set` on a key that already exists keeps its
+     **position**, so the Map stays in id order. (Deleting it and adding it again would move it
+     to the end: see lesson 4 below.)
+   - apply each `Move` **only if `this.#index.get(key) === from`**. This is **compare-and-swap**:
+     if a write changed the key after the copy saw it, the index holds a different object, and
+     the newer value is kept.
+3. **Wait for reads in flight**: they may hold the old file handles. Then close the old handles.
+   On Windows, a file that is still open may not be replaceable or deletable.
+4. **Step 2:** `rename(compact.tmp → 0000M.log)` replaces the newest input atomically; fsync the
+   directory.
+5. **Step 3:** delete the other inputs oldest first; fsync the directory.
+6. If anything fails after step 2 began, memory and disk may disagree. The database becomes
+   read-only (`#failure`); reads keep working, and reopening rebuilds everything from disk.
+
+The new file is renamed **while it is open** (handle from step 1). This works on Linux and
+Windows: Node opens files on Windows with `FILE_SHARE_DELETE`, which allows renaming an open file.
+What would fail on Windows is replacing the **target** while it is open, which is why the old
+handles are closed first.
+
+**`close()`** now waits for a running compaction, then for queued writes, then closes **all**
+segment files.
+
+### File 6: `index.ts` (changed)
+
+```ts
+export {
+  KV,
+  type CompactionResult,
+  type KVOptions,
+  type KVStats,
+  type RecoveryReport,
+  type SegmentStats,
+  type SyncMode,
+} from "./kv.js";
+export { MAX_KEY_SIZE, MAX_VALUE_SIZE } from "./limits.js";
+export {
+  KVError,
+  InvalidKeyError,
+  ValueTooLargeError,
+  DatabaseClosedError,
+  CorruptionError,
+  StorageError,
+  type KVErrorCode,
+} from "./errors.js";
+```
+
+Exports the new public types: `CompactionResult`, `KVStats`, `SegmentStats`, and
+`RecoveryReport` (which `kv.ts` already exported but `index.ts` didn't). `Segment` and the
+compaction internals stay private to the package.
+
+### The tests
+
+| File                      | Tests          | What it proves                                                                                                                                                                                                    |
+| ------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test/segments.test.ts`   | 12             | Rolling at the limit; oversized records get their own file; reads across files; newest record wins on reopen; torn tail repaired on the newest segment only; option validation; stats                             |
+| `test/compaction.test.ts` | 14             | Merging reclaims dead bytes; the output takes the newest input's id; segments stay in id order; tombstones dropped or kept; writes and reads during compaction; `close()` waits; every crash point (16 file sets) |
+| `test/crash/writer.mjs`   | (crash helper) | Now uses 512-byte segments and compacts every 20 writes, so some kills land in the middle of a compaction                                                                                                         |
+
+```ts
+import { appendFile, readdir, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { CorruptionError, KV, type KVOptions } from "../src/index.js";
+import { b, makeTempDir, removeDir } from "./helpers.js";
+
+describe("segments", () => {
+  let dir: string;
+  let db: KV | undefined;
+
+  const openDb = async (options: KVOptions = {}): Promise<KV> => {
+    db = await KV.open(dir, { sync: "none", ...options });
+    return db;
+  };
+  const reopen = async (options: KVOptions = {}): Promise<KV> => {
+    await db?.close();
+    return openDb(options);
+  };
+  const logFiles = async (): Promise<string[]> =>
+    (await readdir(dir)).filter((name) => name.endsWith(".log")).sort();
+  const sizeOf = async (name: string): Promise<number> => (await stat(path.join(dir, name))).size;
+
+  beforeEach(async () => {
+    dir = await makeTempDir();
+  });
+
+  afterEach(async () => {
+    await db?.close();
+    db = undefined;
+    await removeDir(dir);
+  });
+
+  describe("rolling", () => {
+    it("starts a new segment when the next record would not fit", async () => {
+      const kv = await openDb({ maxSegmentBytes: 30 });
+      await kv.set(b("a"), b("1")); // 13 bytes
+      await kv.set(b("b"), b("2")); // 26 bytes: still fits
+      expect(await logFiles()).toEqual(["000001.log"]);
+      await kv.set(b("c"), b("3")); // 39 > 30: goes to a new file
+      expect(await logFiles()).toEqual(["000001.log", "000002.log"]);
+      expect(await sizeOf("000001.log")).toBe(26);
+      expect(await sizeOf("000002.log")).toBe(13);
+    });
+
+    it("puts a record bigger than the limit in a segment of its own", async () => {
+      const kv = await openDb({ maxSegmentBytes: 1 });
+      await kv.set(b("a"), b("1"));
+      await kv.set(b("b"), b("2"));
+      await kv.delete(b("a"));
+      expect(await logFiles()).toEqual(["000001.log", "000002.log", "000003.log"]);
+    });
+
+    it("reads values from every segment", async () => {
+      const kv = await openDb({ maxSegmentBytes: 40 });
+      for (let i = 0; i < 20; i++) await kv.set(b(`k${i}`), b(`v${i}`));
+      expect((await logFiles()).length).toBeGreaterThan(5);
+      for (let i = 0; i < 20; i++) expect(await kv.get(b(`k${i}`))).toEqual(b(`v${i}`));
+    });
+
+    it("rejects a maxSegmentBytes that is not a positive integer", async () => {
+      for (const maxSegmentBytes of [0, -1, 1.5, Number.NaN]) {
+        await expect(KV.open(dir, { maxSegmentBytes })).rejects.toThrow(RangeError);
+      }
+    });
+  });
+
+  describe("reopening", () => {
+    it("replays segments oldest first, so the newest record of a key wins", async () => {
+      const kv = await openDb({ maxSegmentBytes: 1 });
+      await kv.set(b("a"), b("old")); // segment 1
+      await kv.set(b("a"), b("new")); // segment 2
+      await kv.set(b("gone"), b("x")); // segment 3
+      await kv.delete(b("gone")); // segment 4
+      const reopened = await reopen();
+      expect(await reopened.get(b("a"))).toEqual(b("new"));
+      expect(await reopened.get(b("gone"))).toBeUndefined();
+    });
+
+    it("keeps everything across reopens, with any segment size", async () => {
+      const model = new Map<string, string>();
+      let kv = await openDb({ maxSegmentBytes: 64 });
+      for (let round = 0; round < 3; round++) {
+        for (let i = 0; i < 40; i++) {
+          const key = `k${(i * 7 + round) % 25}`;
+          if (i % 5 === 4) {
+            await kv.delete(b(key));
+            model.delete(key);
+          } else {
+            await kv.set(b(key), b(`${round}-${i}`));
+            model.set(key, `${round}-${i}`);
+          }
+        }
+        kv = await reopen({ maxSegmentBytes: 64 * (round + 2) });
+        for (let i = 0; i < 25; i++) {
+          const expected = model.get(`k${i}`);
+          expect(await kv.get(b(`k${i}`))).toEqual(
+            expected === undefined ? undefined : b(expected),
+          );
+        }
+      }
+    });
+
+    it("appends to the newest segment after reopening", async () => {
+      const kv = await openDb({ maxSegmentBytes: 30 });
+      await kv.set(b("a"), b("1"));
+      await kv.set(b("b"), b("2"));
+      await kv.set(b("c"), b("3")); // segment 2
+      const reopened = await reopen({ maxSegmentBytes: 30 });
+      await reopened.set(b("d"), b("4")); // 13 + 13 = 26: still fits in segment 2
+      expect(await logFiles()).toEqual(["000001.log", "000002.log"]);
+      expect(await sizeOf("000002.log")).toBe(26);
+    });
+
+    it("ignores files that are not segments", async () => {
+      await writeFile(path.join(dir, "notes.txt"), "hello");
+      const kv = await openDb();
+      await kv.set(b("a"), b("1"));
+      expect(await (await reopen()).get(b("a"))).toEqual(b("1"));
+    });
+  });
+
+  describe("damage", () => {
+    async function twoSegments(): Promise<void> {
+      const kv = await openDb({ maxSegmentBytes: 1 });
+      await kv.set(b("a"), b("1"));
+      await kv.set(b("b"), b("2"));
+      await kv.close();
+      db = undefined;
+    }
+
+    it("repairs a torn tail on the newest segment", async () => {
+      await twoSegments();
+      await appendFile(path.join(dir, "000002.log"), Buffer.from([7, 7, 7, 7, 7]));
+      const kv = await openDb();
+      expect(kv.recovery.truncatedBytes).toBe(5);
+      expect(await kv.get(b("b"))).toEqual(b("2"));
+    });
+
+    it("reports a torn tail on an older segment as corruption", async () => {
+      await twoSegments();
+      // Only the newest segment can be torn by a crash: segments are fsynced before rolling.
+      await appendFile(path.join(dir, "000001.log"), Buffer.from([7, 7, 7, 7, 7]));
+      await expect(openDb()).rejects.toThrow(CorruptionError);
+    });
+  });
+
+  describe("stats()", () => {
+    it("counts live and dead bytes per segment", async () => {
+      const kv = await openDb({ maxSegmentBytes: 30 });
+      await kv.set(b("a"), b("1")); // segment 1
+      await kv.set(b("a"), b("2")); // segment 1: makes the first record dead
+      await kv.set(b("b"), b("3")); // segment 2
+      expect(kv.stats()).toEqual({
+        keys: 2,
+        totalBytes: 39,
+        liveBytes: 26,
+        segments: [
+          { id: 1, bytes: 26, liveBytes: 13, active: false },
+          { id: 2, bytes: 13, liveBytes: 13, active: true },
+        ],
+      });
+    });
+
+    it("counts a deleted key's records as dead", async () => {
+      const kv = await openDb();
+      await kv.set(b("a"), b("1"));
+      await kv.delete(b("a"));
+      expect(kv.stats()).toMatchObject({ keys: 0, totalBytes: 25, liveBytes: 0 });
+    });
+  });
+});
+```
+
+**Notes on `segments.test.ts`**
+
+- `maxSegmentBytes: 1` gives **every record its own file**: the simplest way to control exactly
+  which record lands in which segment.
+- Record sizes are easy to compute: `set("a", "1")` is 11 + 1 + 1 = 13 bytes, `delete("a")` is 12.
+  The rolling test uses them to assert exact file sizes.
+- The damage tests append 5 bytes of `7`s: not zeros, but at the end of the file, so on the
+  newest segment it is a torn tail, and on an older one it must be corruption.
+
+```ts
+import { readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DatabaseClosedError, KV, type KVOptions } from "../src/index.js";
+import { b, makeTempDir, removeDir } from "./helpers.js";
+
+/** Every file in `dir`, by name. */
+async function snapshot(dir: string): Promise<Map<string, Buffer>> {
+  const files = new Map<string, Buffer>();
+  for (const name of await readdir(dir)) files.set(name, await readFile(path.join(dir, name)));
+  return files;
+}
+
+/** Makes `dir` hold exactly `files`. */
+async function restore(dir: string, files: Map<string, Buffer>): Promise<void> {
+  for (const name of await readdir(dir)) await unlink(path.join(dir, name));
+  for (const [name, bytes] of files) await writeFile(path.join(dir, name), bytes);
+}
+
+describe("compaction", () => {
+  let dir: string;
+  let db: KV | undefined;
+
+  const openDb = async (options: KVOptions = {}): Promise<KV> => {
+    db = await KV.open(dir, { sync: "none", ...options });
+    return db;
+  };
+  const reopen = async (options: KVOptions = {}): Promise<KV> => {
+    await db?.close();
+    return openDb(options);
+  };
+  const logFiles = async (): Promise<string[]> =>
+    (await readdir(dir)).filter((name) => name.endsWith(".log")).sort();
+
+  /** Checks that the database holds exactly what `model` says (for keys k0..k{n-1}). */
+  async function expectModel(kv: KV, model: Map<string, string>, n: number): Promise<void> {
+    for (let i = 0; i < n; i++) {
+      const expected = model.get(`k${i}`);
+      expect(await kv.get(b(`k${i}`)), `k${i}`).toEqual(
+        expected === undefined ? undefined : b(expected),
+      );
+    }
+  }
+
+  beforeEach(async () => {
+    dir = await makeTempDir();
+  });
+
+  afterEach(async () => {
+    await db?.close();
+    db = undefined;
+    await removeDir(dir);
+  });
+
+  describe("what it does", () => {
+    it("merges the immutable segments into one file of live data", async () => {
+      const kv = await openDb({ maxSegmentBytes: 100 });
+      const model = new Map<string, string>();
+      for (let i = 0; i < 200; i++) {
+        await kv.set(b(`k${i % 10}`), b(`v${i}`)); // each key overwritten 20 times
+        model.set(`k${i % 10}`, `v${i}`);
+      }
+      const before = kv.stats();
+      const result = await kv.compact();
+
+      expect(result.segmentsCompacted).toBe(before.segments.length - 1);
+      expect(result.bytesAfter).toBeLessThan(result.bytesBefore);
+      const after = kv.stats();
+      expect(after.segments).toHaveLength(2); // the merged file + the active one
+      expect(after.segments[0]!.bytes).toBe(after.segments[0]!.liveBytes); // nothing dead left
+      expect(after.liveBytes).toBe(before.liveBytes);
+      expect(await logFiles()).toHaveLength(2);
+      await expectModel(kv, model, 10);
+      await expectModel(await reopen(), model, 10);
+    });
+
+    it("gives the merged file the id of the newest input", async () => {
+      const kv = await openDb({ maxSegmentBytes: 1 });
+      for (let i = 0; i < 5; i++) await kv.set(b(`k${i}`), b("v")); // segments 1..5
+      await kv.compact();
+      expect(await logFiles()).toEqual(["000004.log", "000005.log"]);
+    });
+
+    it("does nothing when there is only the active segment", async () => {
+      const kv = await openDb();
+      await kv.set(b("a"), b("1"));
+      expect(await kv.compact()).toEqual({ segmentsCompacted: 0, bytesBefore: 0, bytesAfter: 0 });
+      expect(await logFiles()).toEqual(["000001.log"]);
+    });
+
+    it("drops a tombstone that has nothing left to hide", async () => {
+      const kv = await openDb({ maxSegmentBytes: 30 });
+      await kv.set(b("x"), b("1")); // segment 1
+      await kv.delete(b("x")); // segment 1 (25 bytes)
+      await kv.set(b("y"), b("2")); // segment 2
+      expect((await kv.compact()).bytesAfter).toBe(0);
+      expect(await (await reopen()).get(b("x"))).toBeUndefined();
+    });
+
+    it("can run again and again", async () => {
+      const kv = await openDb({ maxSegmentBytes: 64 });
+      const model = new Map<string, string>();
+      for (let round = 0; round < 5; round++) {
+        for (let i = 0; i < 30; i++) {
+          const key = `k${(i * 3 + round) % 12}`;
+          if (i % 4 === 3) {
+            await kv.delete(b(key));
+            model.delete(key);
+          } else {
+            await kv.set(b(key), b(`${round}.${i}`));
+            model.set(key, `${round}.${i}`);
+          }
+        }
+        await kv.compact();
+        await expectModel(kv, model, 12);
+      }
+      await expectModel(await reopen({ maxSegmentBytes: 64 }), model, 12);
+    });
+
+    it("keeps segments in id order across compactions", async () => {
+      const kv = await openDb({ maxSegmentBytes: 26 });
+      await kv.set(b("x"), b("1")); // segment 1
+      await kv.set(b("p"), b("1")); // segment 1 (26 bytes: full)
+      await kv.delete(b("x")); // segment 2
+      await kv.set(b("q"), b("1")); // segment 2
+      await kv.set(b("y"), b("1")); // segment 3 (active)
+      await kv.compact(); // merges 1 and 2 into a new 2, which keeps x's tombstone
+      await kv.set(b("x"), b("2")); // segment 3: newer than the merged file
+      await kv.set(b("z"), b("1")); // segment 4 (active)
+      expect(kv.stats().segments.map((s) => s.id)).toEqual([2, 3, 4]);
+
+      await kv.compact(); // merges 2 and 3: segment 3 is the newest input, not 2
+      expect(kv.stats().segments.map((s) => s.id)).toEqual([3, 4]);
+      const check = async (db: KV): Promise<void> => {
+        expect(await db.get(b("x"))).toEqual(b("2"));
+        for (const key of ["p", "q", "y", "z"]) expect(await db.get(b(key))).toEqual(b("1"));
+      };
+      await check(kv);
+      await check(await reopen());
+    });
+
+    it("runs compactions one at a time", async () => {
+      const kv = await openDb({ maxSegmentBytes: 40 });
+      for (let i = 0; i < 30; i++) await kv.set(b(`k${i % 5}`), b(`v${i}`));
+      const [first, second] = await Promise.all([kv.compact(), kv.compact()]);
+      expect(first.segmentsCompacted).toBeGreaterThan(1);
+      expect(second.segmentsCompacted).toBe(1); // only the file the first one made
+      for (let i = 25; i < 30; i++) expect(await kv.get(b(`k${i % 5}`))).toEqual(b(`v${i}`));
+    });
+  });
+
+  describe("alongside reads and writes", () => {
+    it("never loses a write made while it runs", async () => {
+      let kv = await openDb({ maxSegmentBytes: 1024 });
+      for (let i = 0; i < 600; i++) await kv.set(b(`k${i % 200}`), b(`old${i}`));
+      // fsync every write from now on: the writes below become slower than the copy.
+      kv = await reopen({ sync: "always", maxSegmentBytes: 1024 });
+
+      const compaction = kv.compact();
+      // Queued now, so all of them run BEFORE the swap (which is queued when the copy is done).
+      // Keys the copy takes before their write lands must keep the newer value at the swap:
+      // that is compare-and-swap's job.
+      const writes = Array.from({ length: 200 }, (_, i) =>
+        i % 5 === 0 ? kv.delete(b(`k${i}`)) : kv.set(b(`k${i}`), b(`new${i}`)),
+      );
+      await Promise.all([compaction, ...writes]);
+
+      const model = new Map<string, string>();
+      for (let i = 0; i < 200; i++) if (i % 5 !== 0) model.set(`k${i}`, `new${i}`);
+      await expectModel(kv, model, 200);
+      await expectModel(await reopen(), model, 200);
+    });
+
+    it("keeps reads working while files are swapped and closed", async () => {
+      const kv = await openDb({ maxSegmentBytes: 128 });
+      for (let i = 0; i < 200; i++) await kv.set(b(`k${i % 50}`), b(`v${i}`));
+
+      let compacting = true;
+      const compaction = kv.compact().finally(() => (compacting = false));
+      let reads = 0;
+      while (compacting) {
+        // Many reads at once, so some are still in flight when the swap happens.
+        const values = await Promise.all(Array.from({ length: 50 }, (_, i) => kv.get(b(`k${i}`))));
+        values.forEach((value, i) => expect(value).toEqual(b(`v${150 + i}`)));
+        reads += values.length;
+      }
+      await compaction;
+      expect(reads).toBeGreaterThan(0);
+    });
+
+    it("is waited for by close()", async () => {
+      const kv = await openDb({ maxSegmentBytes: 64 });
+      for (let i = 0; i < 50; i++) await kv.set(b(`k${i % 5}`), b(`v${i}`));
+      const compaction = kv.compact();
+      await kv.close();
+      await expect(compaction).resolves.toMatchObject({ segmentsCompacted: expect.any(Number) });
+      for (let i = 45; i < 50; i++)
+        expect(await (await reopen()).get(b(`k${i % 5}`))).toEqual(b(`v${i}`));
+    });
+
+    it("is refused after close()", async () => {
+      const kv = await openDb();
+      await kv.close();
+      await expect(kv.compact()).rejects.toThrow(DatabaseClosedError);
+    });
+  });
+
+  describe("crash safety (ADR-0007)", () => {
+    /*
+     * Every record gets a segment of its own (maxSegmentBytes: 1):
+     *   1: set x=1   2: set y=1   3: set y=2   4: set z=1   5: delete x   6: set w=1 (active)
+     * Compaction merges 1..5 into a new 000005.log: y=2, z=1 and the tombstone of x.
+     * x's tombstone must be kept: x=1 is in segment 1, which a crash may leave behind.
+     */
+    const expected = new Map([
+      ["x", undefined],
+      ["y", "2"],
+      ["z", "1"],
+      ["w", "1"],
+    ]);
+
+    async function expectFinalState(): Promise<void> {
+      const kv = await openDb();
+      for (const [key, value] of expected) {
+        expect(await kv.get(b(key)), key).toEqual(value === undefined ? undefined : b(value));
+      }
+      await kv.close();
+      db = undefined;
+    }
+
+    async function writeScenario(): Promise<void> {
+      const kv = await openDb({ maxSegmentBytes: 1 });
+      await kv.set(b("x"), b("1"));
+      await kv.set(b("y"), b("1"));
+      await kv.set(b("y"), b("2"));
+      await kv.set(b("z"), b("1"));
+      await kv.delete(b("x"));
+      await kv.set(b("w"), b("1"));
+      await kv.close();
+      db = undefined;
+    }
+
+    /** Returns the files before compaction and the merged file it produces. */
+    async function compactOnce(): Promise<{ before: Map<string, Buffer>; merged: Buffer }> {
+      await writeScenario();
+      const before = await snapshot(dir);
+      await (await openDb()).compact();
+      await db?.close();
+      db = undefined;
+      return { before, merged: await readFile(path.join(dir, "000005.log")) };
+    }
+
+    it("recovers from a crash while copying (a partial temp file is left)", async () => {
+      await writeScenario();
+      await writeFile(path.join(dir, "compact.tmp"), Buffer.from("half a record"));
+      await expectFinalState();
+      expect(await readdir(dir)).not.toContain("compact.tmp");
+    });
+
+    it("recovers from a crash at every point after the rename", async () => {
+      const { before, merged } = await compactOnce();
+      expect(merged.length).toBe(13 + 13 + 12); // y=2, z=1 and x's tombstone
+
+      // After the rename, old segments 1..4 are deleted one by one. Deleting oldest first, a
+      // crash leaves 1..4, 2..4, 3..4, 4 or nothing behind. Test every one of the 16 subsets:
+      // with the tombstone rule, ANY set of survivors must give the same result.
+      for (let survivors = 0; survivors < 16; survivors++) {
+        const files = new Map(before);
+        files.set("000005.log", merged);
+        for (let id = 1; id <= 4; id++) {
+          if ((survivors & (1 << (id - 1))) === 0) files.delete(`00000${id}.log`);
+        }
+        await restore(dir, files);
+        await expectFinalState();
+      }
+    });
+
+    it("drops the kept tombstone in a later compaction", async () => {
+      await compactOnce();
+      const kv = await openDb({ maxSegmentBytes: 1 });
+      await kv.set(b("v"), b("1")); // rolls: segment 6 is no longer the active one
+      await kv.compact(); // merges 5 and 6: nothing older than x's tombstone is left
+      // The new 000006.log holds y=2, z=1 and w=1 only: x's tombstone is gone.
+      expect((await stat(path.join(dir, "000006.log"))).size).toBe(3 * 13);
+      await kv.close();
+      db = undefined;
+      await expectFinalState();
+    });
+  });
+});
+```
+
+**Notes on `compaction.test.ts`**
+
+- **The crash tests don't kill anything.** They build, **file by file**, exactly what a crash
+  would leave on disk at each point, then open it:
+  - `snapshot` and `restore` save and recreate a folder's files.
+  - "while copying": the original files + a half-written `compact.tmp`.
+  - "after the rename": the original files with `000005.log` replaced by the merged file, and then
+    **every one of the 16 subsets** of segments 1–4 deleted. Deleting oldest first produces only
+    5 of these 16; testing all of them proves the stronger claim from ADR-0007, that any set of
+    survivors is safe.
+  - This is deterministic: the same states every run, unlike a random kill.
+- **"never loses a write made while it runs"** forces the race it tests. Writes use
+  `sync: "always"` (slow), and all 200 are queued right after `compact()` starts, so they are all
+  queued **before** the swap. Keys the copy takes before their write lands must keep the new value
+  at the swap: that is compare-and-swap's job. (See "What building it taught us" for why the first
+  two versions of this test proved nothing.)
+- "keeps reads working" fires batches of 50 `get`s until the compaction finishes, so reads are in
+  flight during the swap.
+
+**The crash writer** (`test/crash/writer.mjs`):
+
+```js
+// Child process for the crash test. Writes forever, printing the number of each acknowledged
+// write, until the parent kills it. It uses the compiled engine (dist/), so build first.
+import { KV } from "../../dist/index.js";
+
+const [dir, round] = process.argv.slice(2);
+// Small segments and frequent compactions, so some kills land in the middle of a compaction.
+const db = await KV.open(dir, { sync: "always", maxSegmentBytes: 512 });
+
+for (let i = 0; ; i++) {
+  await db.set(Buffer.from(`r${round}-k${i}`), Buffer.from(`value-${round}-${i}`));
+  await db.set(Buffer.from(`counter-r${round}`), Buffer.from(String(i)));
+  // Both writes have resolved: they are acknowledged, so report them.
+  process.stdout.write(`${i}\n`);
+  if (i % 20 === 19) await db.compact();
+}
+```
+
+`crash.test.ts` itself is unchanged. Each kill now has a good chance of landing in the middle of a
+compaction; a manual run showed a leftover `compact.tmp` after a kill, and the next `open()`
+recovered.
+
+## What building it taught us
+
+**1. The design had a hole, and a test found it.** ADR-0007 first said "drop every tombstone;
+deleting old files oldest-first keeps deleted keys deleted". But a tombstone in the **newest
+input** is destroyed by the **rename** (step 2), not by a deletion (step 3), and no deletion order
+can protect it. The crash-point test with `x=1` in segment 1 and `delete x` in segment 5 shows
+`x` coming back. Fix: keep a tombstone when an older input holds its key. With that rule, **any**
+set of surviving old files is safe, so the deletion order no longer matters for correctness.
+ADR-0007 now has a "Found during implementation" section.
+
+**2. A concurrency test that doesn't force the interleaving proves nothing.** The first version of
+"never loses a write" overwrote keys while compaction ran, and passed. It **also passed with
+compare-and-swap removed**. Counting showed why: by the time the copy started, the writes had
+already overwritten every key, so the copy moved **zero** records and the swap had nothing to
+check. A second version (writes in reverse order, then writes in a loop) had the same problem.
+The final version queues the writes before the swap can be queued, which makes the race happen on
+every run. With compare-and-swap removed, it now fails 5 runs out of 5.
+
+**3. Some protections can't be caught by a test, and that's worth knowing.** Removing the "wait
+for in-flight reads" step doesn't fail any test. Node's `FileHandle.close()` already waits for
+operations that are running on that handle, so the reads in flight finish anyway. The engine
+keeps its own tracking so it doesn't depend on that detail.
+
+**4. A `Map` remembers insertion order, and that bit us.** The first `#swap` deleted **every**
+input from `#segments`, then added the newest input's id again for the new file. A `Map` puts a
+re-added key at the **end**, so the merged file ended up _after_ the active segment. The next
+compaction then got its inputs in the wrong order: it treated the merged file as the newest
+input, let its old tombstone beat a newer value, and lost the value. The 84 tests at that point
+all passed. It was found by re-reading the code, and the test "keeps segments in id order across
+compactions" now reproduces it. The fix: never delete the newest input's id; overwrite it, which
+keeps its position.
+
+**Checked by breaking the code on purpose:**
+
+| Deliberate bug                                | Caught?                                                  |
+| --------------------------------------------- | -------------------------------------------------------- |
+| Drop **every** tombstone                      | Yes: crash at every point after the rename               |
+| No compare-and-swap (always apply the move)   | Yes, 5/5 runs: never loses a write made while it runs    |
+| Accept a torn tail in any segment             | Yes: torn tail on an older segment                       |
+| Don't delete a leftover `compact.tmp`         | Yes: crash while copying                                 |
+| Copy values that were overwritten since       | Yes: 5 tests (stale data, wrong sizes)                   |
+| Re-add the merged file at the end of the Map  | Yes: keeps segments in id order across compactions       |
+| Delete old segments **newest** first          | No, correctly: with the tombstone rule any order is safe |
+| Don't wait for in-flight reads before closing | No: `FileHandle.close()` waits for them itself           |
+
+Results in the reference build: `pnpm check` green, **85 tests** in 8 files (59 + 12 + 14). The
+crash test passed 9 runs in a row with compaction running inside it.
+
+## Code review: round 1 (my version)
+
+Result when first submitted: `pnpm check` stopped at the formatting step. Run on their own, the
+other checks showed **10 typecheck errors** and **73 failing tests**, and the crash test could
+not even build the engine. Almost all of it came from one file.
+
+| #   | Problem                                                                      | Effect                                                                                                                                 | Fix                                      |
+| --- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| 1   | `segments.ts` was **empty** (0 bytes on disk: never typed, or not saved)     | 7 "has no exported member" errors in `kv.ts` and `compaction.ts`, and every test that opens a database failed                          | Typed the file in from the walkthrough   |
+| 2   | Side effect of 1: `Segment` unknown, so `record.segment.id` had no type      | 3 more errors in `compaction.ts` ("`entry` is possibly undefined"): TypeScript's narrowing stops working when a type can't be resolved | Gone once `segments.ts` existed          |
+| 3   | `compaction.ts` had Windows line endings (CRLF)                              | `format:check` failed                                                                                                                  | Converted to LF                          |
+| 4   | No newline at the end of `compaction.ts`, `kv.ts`, `recovery.ts`, `index.ts` | `format:check` failed                                                                                                                  | `pnpm format`                            |
+| 5   | `keydir.ts` comments: `//` instead of `/** */`, typos, `00001.log`           | Hover documentation lost; the file-name format was documented wrong (5 digits instead of 6)                                            | Rewrote as doc comments, fixed the typos |
+
+After the fixes, every file is byte-for-byte the reference version: `pnpm check` green, **85
+tests** in 8 files, crash test included.
+
+**What went right:** `kv.ts` and `compaction.ts`, the hardest code of the stage, were typed
+**exactly** right. That includes compare-and-swap, the Map-order fix, the tombstone rule and the
+"no await between entry and file" rule in `get()`.
+
+**Lessons**
+
+- **One missing file can look like many bugs.** 10 type errors and 73 failures, but only one
+  cause. Read the **first** error first: "Module './segments.js' has no exported member
+  'Segment'" pointed straight at it. The `entry is possibly undefined` errors were noise caused by
+  the missing type.
+- **Check that the file is saved.** A tab with a dot (●) in VS Code has unsaved changes, and the
+  tools only see what's on disk. `File > Auto Save` avoids this.
+- **Line endings:** VS Code shows `CRLF` or `LF` in the status bar; click it to switch. Setting
+  `"files.eol": "\n"` makes new files LF on Windows.
+
+## Questions and answers
+
+**Q4.1 — (Answered)** _"Compaction drops a tombstone. Describe exactly how a deleted key could come
+back to life, and how your design prevents it."_
+
+_Model answer (written by the mentor: rephrase it in your own words before an interview):_
+
+**A tombstone is only needed while an older copy of its key exists somewhere.** It is the thing
+that tells replay "ignore the value you saw earlier". Drop it while that earlier value still
+exists, and replay sees the value with nothing after it saying "deleted".
+
+The concrete case in this engine: `x=1` is in segment 1 and `delete x` is in segment 5.
+Compaction merges segments 1–5:
+
+1. It writes the live data into a temp file. `x` is dead, so it isn't copied.
+2. It renames the temp file over `000005.log`. **The old segment 5, with the tombstone, is gone
+   at this moment.**
+3. It deletes segments 1–4.
+
+A crash between steps 2 and 3 leaves `000001.log` (with `x=1`) plus the new `000005.log`
+(without anything about `x`). On restart, replay finds `x=1` and nothing hides it: **the deleted
+key is back.** Our first design (ADR-0007) had exactly this hole. It relied on deleting old files
+oldest-first, but no deletion order can protect a tombstone that the **rename** destroyed.
+
+**How the design prevents it:** compaction keeps a tombstone in the new file **if an older input
+segment also holds its key**, because that older file might survive a crash. The new file
+replays after every surviving old file, so the tombstone still wins. A tombstone whose key appears
+only in its own segment, before it, hides nothing outside that segment, so it is dropped.
+
+And it doesn't keep tombstones forever: after the old files are gone, the **next** compaction sees
+no older copy and drops it. The test "recovers from a crash at every point after the rename"
+builds all 16 possible sets of surviving files and checks that `x` stays deleted in every one.
+It fails if the rule is removed.
+
+**In an interview, add:** this is the general problem of **deletes in log-structured storage**.
+LSM trees (RocksDB, Cassandra) have the same issue. They may drop a tombstone only when compacting
+into the **bottom** level, where no older data can exist. Cassandra also waits a grace period
+(`gc_grace_seconds`) so that replicas that missed the delete don't bring the data back.
+
+**Q4.2 — (Answered)** _"A `set` overwrites a key while compaction is copying the old value of that
+same key. What goes wrong if compaction updates the index blindly?"_
+
+_Model answer (written by the mentor: rephrase it in your own words before an interview):_
+
+**The newer value is silently replaced by the older one: a lost update.** The timeline:
+
+1. Compaction copies `k=old` from an old segment into the new file, and remembers "move `k` to
+   the new file at offset X".
+2. Meanwhile, `set(k, "new")` writes to the active segment and points the index at it. The
+   caller is told "saved".
+3. Compaction finishes and applies its moves **blindly**: `index.set(k, new file @ X)`. The index
+   now points at `old`.
+
+From now on `get(k)` returns `old`, though the write was acknowledged. Nothing crashes and no
+error appears. It's the worst kind of bug, because it only happens under concurrency, and only
+in a narrow timing window.
+
+On disk the data is actually fine (`k=new` in a newer segment replays last), so a restart
+"fixes" it. That makes it even harder to notice: memory and disk disagree until the next restart.
+
+**How we prevent it: compare-and-swap.** For every move, compaction remembers the exact index
+entry object it saw (`from`). At the swap, inside the write queue, it updates the index **only if
+the entry is still that same object**: `if (index.get(key) === from) index.set(key, to)`. Any
+write in between replaced the entry with a new object, so the check fails and the newer value
+stays. It works because entries are never changed in place, only replaced. That rule is written
+in `keydir.ts`.
+
+**Why the queue alone isn't enough:** the swap runs in the write queue, so no write happens
+**during** the swap. But the **copy** runs outside the queue, for a long time, while writes keep
+going. The race is between the copy and the writes, and only the compare-and-swap check catches
+it.
+
+**A lesson from testing this:** our first test of this passed even with compare-and-swap removed.
+The writes all landed before the copy started, so no move was ever stale. The final test queues
+200 slow (`sync: "always"`) writes right after `compact()` starts, so they are guaranteed to be
+queued before the swap. Without compare-and-swap it fails every time. **A concurrency test must
+force the interleaving it claims to test.**
+
+**Q4.3 — (Answered)** _"Your process crashes half-way through compaction. Walk me through what
+`open()` finds on disk, and why the result is still correct."_
+
+_Model answer (written by the mentor: rephrase it in your own words before an interview):_
+
+Compaction has three steps, and the answer depends on which one the crash interrupts. Say we
+compact segments 1–5 and segment 6 is active.
+
+**Crash during step 1 (copying into `compact.tmp`):**
+
+- On disk: all old segments 1–5, untouched, segment 6, and a partial `compact.tmp`.
+- `open()` deletes `compact.tmp` first, then replays 1–6 as if compaction never started.
+- Correct because nothing the database relies on was changed yet: the temp file isn't a segment
+  name, so replay never reads it.
+
+**Crash during step 2 (the rename):**
+
+- `rename()` is **atomic**: `000005.log` is either the whole old file or the whole new one,
+  never a mix. Either case is covered by the case before or the case after.
+- The new file was **fsynced before** the rename. Otherwise a power cut could keep the rename but
+  lose the file's contents.
+
+**Crash after the rename, during step 3 (deleting segments 1–4):**
+
+- On disk: any of the old segments 1–4 that weren't deleted yet, the **new** `000005.log`, and
+  segment 6.
+- `open()` replays them in id order. The new segment 5 holds the final state of everything in
+  1–5, and it replays **after** any survivor:
+  - a live key: its newest value is in the new segment 5, which wins;
+  - a deleted key with an older copy: the tombstone was kept in segment 5, which wins (Q4.1);
+  - any other key: all of its records are in one segment, ending with its tombstone, so it
+    replays as deleted anyway.
+- So **any** set of survivors gives the same answer. The test builds all 16 of them.
+- The leftover old files only waste space. The next compaction includes them again.
+
+**What about writes during the compaction?** They went to segment 6 (or later), which compaction
+never touches, and which replays after segment 5. So the newer values win, and recovery of a
+torn tail on segment 6 works as in Stage 3.
+
+**Why no manifest file is needed:** the state on disk is always "a set of segment files, replayed
+in id order". Every step of compaction leaves a set that replays correctly, so `open()` doesn't
+need to know a compaction was running. (RocksDB uses a MANIFEST log instead, because its
+compactions produce many files whose order can't be expressed by names alone.)
+
+**In an interview, add:** the pattern is "write new, fsync, atomically rename, fsync the
+directory, then delete old". It's how editors save files safely and how many databases install
+new data files.
