@@ -1,7 +1,7 @@
-import { readFile, stat, truncate, writeFile } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { CorruptionError, KV, MAX_VALUE_SIZE } from "../src/index.js";
+import { KV, MAX_VALUE_SIZE } from "../src/index.js";
 import { b, makeTempDir, removeDir } from "./helpers.js";
 
 const LOG = "000001.log";
@@ -140,41 +140,5 @@ describe("persistence", () => {
       expect(await db.get(b("a"))).toEqual(b("1"));
     });
   });
-
-  describe("damaged log file", () => {
-    async function writeOneRecordThen(damage: (file: string) => Promise<void>): Promise<void> {
-      await db.set(b("key"), b("value"));
-      await db.close();
-      await damage(path.join(dir, LOG));
-    }
-
-    it("rejects a flipped bit with CorruptionError", async () => {
-      await writeOneRecordThen(async (file) => {
-        const bytes = await readFile(file);
-        bytes[13]! ^= 0x01; // inside the key
-        await writeFile(file, bytes);
-      });
-      await expect(KV.open(dir, { sync: "none" })).rejects.toThrow(CorruptionError);
-      db = await openEmptyAfterCleanup();
-    });
-
-    it("rejects a truncated record with CorruptionError", async () => {
-      await writeOneRecordThen(async (file) => truncate(file, 15));
-      await expect(KV.open(dir, { sync: "none" })).rejects.toThrow(CorruptionError);
-      db = await openEmptyAfterCleanup();
-    });
-
-    it("rejects a truncated header with CorruptionError", async () => {
-      await writeOneRecordThen(async (file) => truncate(file, 5));
-      await expect(KV.open(dir, { sync: "none" })).rejects.toThrow(CorruptionError);
-      db = await openEmptyAfterCleanup();
-    });
-
-    /** Gives afterEach an open database to close, in a fresh folder. */
-    async function openEmptyAfterCleanup(): Promise<KV> {
-      await removeDir(dir);
-      dir = await makeTempDir();
-      return KV.open(dir, { sync: "none" });
-    }
-  });
+  // Damaged log files are covered by recovery.test.ts (Stage 3 changed the rules).
 });

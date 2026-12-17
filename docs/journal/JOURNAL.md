@@ -20,8 +20,8 @@ each stage together with their answers.
 | 0     | Planning, tooling and CI   | **Done**        |
 | 1     | Engine API (in-memory)     | **Done**        |
 | 2     | Append-only log            | **Done**        |
-| 3     | Crash recovery             | **In progress** |
-| 4     | Segments and compaction    | Not started     |
+| 3     | Crash recovery             | **Done**        |
+| 4     | Segments and compaction    | **In progress** |
 | 5     | TCP server and protocol    | Not started     |
 | 6     | CLI                        | Not started     |
 | 7     | Metrics and benchmarks     | Not started     |
@@ -1721,3 +1721,1005 @@ Options:
    detected.
 
 This is part of Stage 3's design discussion.
+
+<div class="page-break"></div>
+
+# 6. Stage 3 — Crash recovery
+
+**Status:** Done (17 Dec 2026). 59 / 59 tests, `pnpm check` green. Questions answered with model
+answers.
+
+## Goal
+
+After a crash, `open()` must succeed, every acknowledged write must still be there, and the log
+must be clean again before new writes are appended. Real damage must still be reported, never
+silently hidden. And we prove all of this with crash tests.
+
+## Concepts
+
+### 1. What a crash actually leaves behind
+
+Because the log is append-only, a crash can only interrupt the **last** write. What's left at the
+end of the file depends on how far that write got:
+
+| What the tail looks like                         | How it happens                                                           |
+| ------------------------------------------------ | ------------------------------------------------------------------------ |
+| Clean: the last record is complete               | The crash came between writes                                            |
+| **Torn record**: header or body cut off          | Power failed part-way through writing the record                         |
+| **Complete length, wrong bytes**: CRC mismatch   | The OS wrote the record's disk blocks out of order, then lost power      |
+| **Zeros**: the file is longer, but the end is 0s | The file size was updated before the data blocks were (some filesystems) |
+
+Today, every one of these makes `open()` throw `CorruptionError`: the database refuses to start,
+even though every **acknowledged** write is intact. That's the problem Stage 3 solves.
+
+### 2. Torn tail vs real corruption
+
+The key question when `open()` finds a bad record: **is it the tail of an interrupted write, or
+damage in the middle of good data?**
+
+- **Torn tail:** the damage reaches the end of the file, and nothing valid follows it. This is a
+  write that was never acknowledged (with `sync: "always"`, `set()` hadn't returned yet). Cutting
+  it off loses nothing anyone was promised.
+- **Real corruption:** a bad record **followed by valid records**. That's a flipped bit or a
+  failing disk in data that was acknowledged long ago. Cutting from there to the end would
+  **silently delete acknowledged data**. It must be reported.
+
+RocksDB lets users choose how strict to be, with four "WAL recovery modes": tolerate a corrupted
+tail, absolute consistency (any damage is an error), point-in-time recovery (stop at the first bad
+record, drop everything after), and skip any corrupted record.
+
+### 3. Truncate, then fsync, before writing
+
+Once a torn tail is found, the file must be **cut back** (truncated) to the end of the last good
+record, and that cut must be made durable with `fsync`, **before** any new record is appended.
+Otherwise new records land after the garbage, and the next `open()` meets the garbage in the
+**middle** of the file, which now looks like real corruption.
+
+### 4. The directory needs fsync too
+
+A file's name lives in its **directory**, which is a separate thing on disk. `fsync(file)` makes
+the file's contents durable, but on Linux a newly **created** file can vanish after a crash unless
+the directory is fsynced too. The fix: after creating the log file, open the directory and fsync
+it. Windows doesn't allow opening a directory this way (NTFS handles it differently), so this
+step is skipped there.
+
+### 5. Verifying reads
+
+Today `get` reads only the value bytes and trusts them (Q2.4). Reading the **whole** record and
+checking its CRC on every `get` detects damage that happened after start-up. It also checks that
+the key stored in the record is the key asked for, which catches index bugs. The extra cost is
+reading the header and key again (at most ~1 KiB) and computing the CRC.
+
+### 6. Crash testing: what a killed process can and can't simulate
+
+- **Killing the process** (`SIGKILL` on Linux, `TerminateProcess` on Windows) stops it instantly,
+  mid-loop. But the operating system is still running, so everything already handed to it with
+  `write()` survives in the page cache. It tests "every acknowledged write is there after a
+  restart", but it rarely produces a torn record.
+- **Power loss** is what tears records. Simulating it for real needs a virtual machine or special
+  kernel tools (like Linux's `dm-flakey`).
+- **Fault injection** is the practical middle ground: take a good log and **damage it on
+  purpose**: cut it at every possible byte inside the last record, append zeros, append random
+  garbage, flip bits in the middle. Each case has a known correct outcome.
+
+Using both (kill tests plus fault injection) and being honest about what neither covers is a
+strong interview answer.
+
+## Decisions made
+
+Decided 16 Dec 2026, recorded in full in ADR-0006.
+
+| #   | Question        | Decision                                                                    |
+| --- | --------------- | --------------------------------------------------------------------------- |
+| 1   | Recovery policy | Truncate a torn tail; `CorruptionError` for damage followed by real data    |
+| 2   | Verify reads    | Every `get` reads the whole record and checks the CRC and the key           |
+| 3   | Directory fsync | Fsync the directory after creating the log file; skipped on Windows         |
+| 4   | Crash tests     | Kill tests (child process) plus fault injection, in CI on Linux and Windows |
+
+**The torn-tail rule.** A bad record at offset X is a torn tail if: fewer than 11 bytes are left;
+or its header is valid but the record runs past the end of the file; or the record is complete
+but its CRC is wrong and only zero bytes (or nothing) follow it; or its header is impossible and
+everything from X to the end is zero. Anything else is corruption.
+
+Mentor defaults: `open()` reports what it did through a read-only `recovery` property
+(`{ truncatedBytes }`); the kill-test child process runs the built engine from `dist/`.
+
+## Code walkthrough
+
+The reference code for every file, with the reasoning behind it. Build order: `io.ts` →
+`keydir.ts` → `record.ts` → `recovery.ts` → `kv.ts` → `index.ts`. `errors.ts`, `crc32.ts` and
+`limits.ts` don't change.
+
+| File              | New or changed | Purpose                                                           |
+| ----------------- | -------------- | ----------------------------------------------------------------- |
+| `src/io.ts`       | Changed        | Two new helpers: `isZeroRange`, `fsyncDirectory`                  |
+| `src/keydir.ts`   | New            | The index types and `mapKey`, shared by `kv.ts` and `recovery.ts` |
+| `src/record.ts`   | Changed        | New `decodeRecord`: verifies a whole record, used by `get`        |
+| `src/recovery.ts` | New            | Replays the log and applies the torn-tail rule (ADR-0006)         |
+| `src/kv.ts`       | Changed        | `open` repairs a torn tail; `get` verifies; directory fsync       |
+| `src/index.ts`    | Changed        | Exports the `RecoveryReport` type                                 |
+
+### File 1: `io.ts` (changed)
+
+**Why.** Recovery needs two new low-level operations: "is the rest of the file all zeros?" (the
+torn-tail rule) and "make a new file's name durable" (directory fsync). Like `readExactly` and
+`writeAll`, they belong with the other raw file operations.
+
+```ts
+import { open, type FileHandle } from "node:fs/promises";
+import { CorruptionError } from "./errors.js";
+
+/** Fills `target` with bytes from `file`, starting at `position`. Keeps reading until full. */
+export async function readExactly(
+  file: FileHandle,
+  target: Buffer,
+  position: number,
+): Promise<void> {
+  let done = 0;
+  while (done < target.length) {
+    const { bytesRead } = await file.read(target, done, target.length - done, position + done);
+    if (bytesRead === 0) {
+      throw new CorruptionError(`unexpected end of file at offset ${position + done}`);
+    }
+    done += bytesRead;
+  }
+}
+
+/** Writes all of `data` to the end of `file` (opened in append mode). Keeps writing until done. */
+export async function writeAll(file: FileHandle, data: Buffer): Promise<void> {
+  let done = 0;
+  while (done < data.length) {
+    const { bytesWritten } = await file.write(data, done, data.length - done);
+    done += bytesWritten;
+  }
+}
+
+/** True if every byte of `file` from `start` up to `end` is zero (also true when start >= end). */
+export async function isZeroRange(file: FileHandle, start: number, end: number): Promise<boolean> {
+  const chunk = Buffer.alloc(64 * 1024);
+  for (let position = start; position < end; position += chunk.length) {
+    const length = Math.min(chunk.length, end - position);
+    const view = chunk.subarray(0, length);
+    await readExactly(file, view, position);
+    if (view.some((byte) => byte !== 0)) return false;
+  }
+  return true;
+}
+
+/**
+ * Makes a newly created file's name durable by fsyncing its directory.
+ * Windows can't open a directory for fsync (and NTFS journals file creation), so skip it there.
+ */
+export async function fsyncDirectory(dir: string): Promise<void> {
+  if (process.platform === "win32") return;
+  const handle = await open(dir, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+```
+
+**What's new**
+
+- `import { open, type FileHandle }`: `open` is now needed as a value (to open the directory), so
+  the import is no longer type-only.
+- **`isZeroRange(file, start, end)`**
+  - Reads the range in chunks of 64 KiB, so a gigabyte of zero padding never has to fit in
+    memory at once.
+  - `chunk.subarray(0, length)`: the last chunk is usually shorter; `subarray` gives a view of
+    just the bytes we need, without allocating a new Buffer.
+  - `view.some((byte) => byte !== 0)`: stops at the first non-zero byte.
+  - An empty range (`start >= end`) returns `true` because the loop never runs. That's what lets
+    "the record is cut off and nothing follows" count as a torn tail.
+- **`fsyncDirectory(dir)`**
+  - On Linux and macOS, a directory can be opened like a file (`"r"` = read-only) and fsynced. That
+    makes its list of names, including our newly created log file, durable.
+  - `process.platform === "win32"`: Windows refuses to open a directory this way, and NTFS
+    already journals file creation, so we skip it.
+  - `try / finally`: the directory handle is closed whether `sync()` works or throws.
+
+### File 2: `keydir.ts` (new)
+
+**Why.** Both `kv.ts` and the new `recovery.ts` need the index entry type and `mapKey`. Keeping
+them in `kv.ts` would force `recovery.ts` to import from `kv.ts`, while `kv.ts` imports from
+`recovery.ts`: a circular dependency. Shared pieces go into their own small module.
+
+```ts
+/** Where a key's current value lives in the log. */
+export interface IndexEntry {
+  valueOffset: number;
+  valueSize: number;
+}
+
+/** The in-memory index ("keydir"): mapped key -> where its value is. */
+export type KeyDir = Map<string, IndexEntry>;
+
+/** Turns a key into a Map-friendly string: one character per byte, lossless. */
+export function mapKey(key: Buffer): string {
+  return key.toString("latin1");
+}
+```
+
+- `KeyDir` is a **type alias**: a new name for `Map<string, IndexEntry>`. It documents intent
+  ("this map is the index") and gives one place to change if the index structure changes.
+- "Keydir" is the name Bitcask, the design we follow, gives its in-memory index.
+
+### File 3: `record.ts` (changed)
+
+**Why.** `get` now verifies every record it reads (ADR-0006). The checking logic belongs with the
+file format, next to `encodeRecord` and `decodeHeader`, not in `kv.ts`.
+
+```ts
+import { crc32 } from "./crc32.js";
+import { CorruptionError } from "./errors.js";
+import { MAX_KEY_SIZE, MAX_VALUE_SIZE } from "./limits.js";
+
+/*
+ * | crc32 | type | keyLen | valLen | key bytes | value bytes |
+ * |  4 B  |  1 B |  u16   |  u32   |  keyLen   |   valLen    |
+ * The CRC covers every byte after the CRC field. Numbers are little-endian.
+ */
+const CRC_OFFSET = 0;
+const TYPE_OFFSET = 4;
+const KEY_LENGTH_OFFSET = 5;
+const VALUE_LENGTH_OFFSET = 7;
+export const HEADER_SIZE = 11;
+
+export const RecordType = {
+  Set: 1,
+  Delete: 2,
+} as const;
+export type RecordType = (typeof RecordType)[keyof typeof RecordType];
+
+export interface RecordHeader {
+  crc: number;
+  type: RecordType;
+  keyLength: number;
+  valueLength: number;
+}
+
+// builds one complete record ready to append the log
+export function encodeRecord(type: RecordType, key: Buffer, value: Buffer): Buffer {
+  //allocUnsafe skips zero filling the memory safe here every byte is written below
+  const record = Buffer.allocUnsafe(HEADER_SIZE + key.length + value.length);
+  record.writeUInt32LE(0, CRC_OFFSET);
+  record.writeUInt8(type, TYPE_OFFSET);
+  record.writeUInt16LE(key.length, KEY_LENGTH_OFFSET);
+  record.writeUInt32LE(value.length, VALUE_LENGTH_OFFSET);
+  key.copy(record, HEADER_SIZE);
+  value.copy(record, HEADER_SIZE + key.length);
+  const crc = crc32(record.subarray(TYPE_OFFSET));
+  record.writeUInt32LE(crc, CRC_OFFSET);
+  return record;
+}
+
+//reads a header and checks that it makes sense position is only for error message
+export function decodeHeader(header: Buffer, position: number): RecordHeader {
+  const crc = header.readUInt32LE(CRC_OFFSET);
+  const type = header.readUInt8(TYPE_OFFSET);
+  const keyLength = header.readUInt16LE(KEY_LENGTH_OFFSET);
+  const valueLength = header.readUInt32LE(VALUE_LENGTH_OFFSET);
+
+  if (type !== RecordType.Set && type !== RecordType.Delete) {
+    throw new CorruptionError(`invalid record type ${type} at offset ${position}`);
+  }
+  if (keyLength === 0 || keyLength > MAX_KEY_SIZE) {
+    throw new CorruptionError(`impossible key length ${keyLength} at offset ${position}`);
+  }
+  if (valueLength > MAX_VALUE_SIZE || (type === RecordType.Delete && valueLength !== 0)) {
+    throw new CorruptionError(`impossible value length ${valueLength} at offset ${position}`);
+  }
+  return { crc, type, keyLength, valueLength };
+}
+
+/** The CRC that a record with this header and body (key + value bytes) should have. */
+export function expectedCrc(header: Buffer, body: Buffer): number {
+  return crc32(body, crc32(header.subarray(TYPE_OFFSET, HEADER_SIZE)));
+}
+
+export interface DecodedRecord {
+  type: RecordType;
+  key: Buffer;
+  value: Buffer;
+}
+
+/**
+ * Checks and decodes one complete record (header + key + value) read from `position`.
+ * Throws CorruptionError if anything doesn't add up.
+ */
+export function decodeRecord(record: Buffer, position: number): DecodedRecord {
+  const header = record.subarray(0, HEADER_SIZE);
+  const { crc, type, keyLength, valueLength } = decodeHeader(header, position);
+  if (record.length !== HEADER_SIZE + keyLength + valueLength) {
+    throw new CorruptionError(`record size does not match its header at offset ${position}`);
+  }
+  const body = record.subarray(HEADER_SIZE);
+  if (expectedCrc(header, body) !== crc) {
+    throw new CorruptionError(`checksum mismatch at offset ${position}`);
+  }
+  return { type, key: body.subarray(0, keyLength), value: body.subarray(keyLength) };
+}
+```
+
+**What's new: `decodeRecord(record, position)`**
+
+1. `decodeHeader` checks the header's type and lengths, as before.
+2. `record.length !== HEADER_SIZE + keyLength + valueLength`: the header must agree with the number
+   of bytes we read. If the index's idea of the size and the header's disagree, something is
+   wrong.
+3. The CRC is checked over the header fields and the body.
+4. The result's `key` and `value` are `subarray` **views** into `record`: no copying.
+
+`DecodedRecord` is an interface for the result, so callers get named fields instead of a tuple.
+
+### File 4: `recovery.ts` (new)
+
+**Why.** This is the heart of Stage 3. Replaying the log moved out of `kv.ts` into its own file
+because it now has real decisions to make (the torn-tail rule), and keeping it separate keeps
+`kv.ts` about reading and writing.
+
+```ts
+import type { FileHandle } from "node:fs/promises";
+import { CorruptionError } from "./errors.js";
+import { isZeroRange, readExactly } from "./io.js";
+import { type KeyDir, mapKey } from "./keydir.js";
+import { HEADER_SIZE, RecordType, decodeHeader, expectedCrc } from "./record.js";
+
+export interface ReplayResult {
+  /** The rebuilt index. */
+  index: KeyDir;
+  /** Where the last good record ends. Everything from here on must be cut off. */
+  validEnd: number;
+  /** The file's size before recovery. */
+  fileSize: number;
+}
+
+/** What was found at one offset of the log. */
+type Step =
+  | {
+      kind: "record";
+      type: RecordType;
+      key: Buffer;
+      valueOffset: number;
+      valueSize: number;
+      size: number;
+    }
+  | { kind: "damaged"; reason: string; restStartsAt: number };
+
+/**
+ * Reads the whole log and rebuilds the index (ADR-0006).
+ * A damaged record at the end of the file is a torn write from a crash: replay stops there and
+ * reports `validEnd`, so the caller can truncate. A damaged record followed by real data means
+ * acknowledged data was damaged: that is reported as CorruptionError.
+ */
+export async function replayLog(file: FileHandle): Promise<ReplayResult> {
+  const { size } = await file.stat();
+  const index: KeyDir = new Map();
+  const header = Buffer.alloc(HEADER_SIZE);
+  let offset = 0;
+
+  while (offset < size) {
+    const step = await readStep(file, offset, size, header);
+
+    if (step.kind === "damaged") {
+      // Torn tail only if nothing but zero bytes (or nothing at all) follows the damage.
+      if (await isZeroRange(file, step.restStartsAt, size)) {
+        return { index, validEnd: offset, fileSize: size };
+      }
+      throw new CorruptionError(`${step.reason} at offset ${offset}, followed by more data`);
+    }
+
+    const k = mapKey(step.key);
+    if (step.type === RecordType.Set) {
+      index.set(k, { valueOffset: step.valueOffset, valueSize: step.valueSize });
+    } else {
+      index.delete(k);
+    }
+    offset += step.size;
+  }
+  return { index, validEnd: size, fileSize: size };
+}
+
+/** Reads the record at `offset`, or describes how it is damaged. */
+async function readStep(
+  file: FileHandle,
+  offset: number,
+  size: number,
+  header: Buffer,
+): Promise<Step> {
+  if (size - offset < HEADER_SIZE) {
+    return { kind: "damaged", reason: "truncated header", restStartsAt: size };
+  }
+  await readExactly(file, header, offset);
+
+  let decoded;
+  try {
+    decoded = decodeHeader(header, offset);
+  } catch (err) {
+    if (!(err instanceof CorruptionError)) throw err;
+    // The header itself is garbage, so we can't know where this record ends:
+    // the whole rest of the file, from this offset, must be zeros.
+    return { kind: "damaged", reason: "impossible header", restStartsAt: offset };
+  }
+
+  const { crc, type, keyLength, valueLength } = decoded;
+  const recordSize = HEADER_SIZE + keyLength + valueLength;
+  if (offset + recordSize > size) {
+    return { kind: "damaged", reason: "truncated record", restStartsAt: size };
+  }
+
+  const body = Buffer.alloc(keyLength + valueLength);
+  await readExactly(file, body, offset + HEADER_SIZE);
+  if (expectedCrc(header, body) !== crc) {
+    return { kind: "damaged", reason: "checksum mismatch", restStartsAt: offset + recordSize };
+  }
+
+  return {
+    kind: "record",
+    type,
+    key: body.subarray(0, keyLength),
+    valueOffset: offset + HEADER_SIZE + keyLength,
+    valueSize: valueLength,
+    size: recordSize,
+  };
+}
+```
+
+**The two result types**
+
+- `ReplayResult`: the rebuilt index, plus two offsets. `validEnd` is where the last good record
+  ends; `fileSize` is the size before recovery. If they differ, the difference is the torn tail.
+- `Step` is a **discriminated union**: an object that is **either** a good record **or** a
+  description of damage, told apart by its `kind` field. After `if (step.kind === "damaged")`,
+  TypeScript knows exactly which fields exist. It's a clean way to return "one of several
+  outcomes" without throwing.
+
+**`readStep`: what is at this offset?** It checks in the order the bytes appear:
+
+| Check                                     | Result                       | `restStartsAt`              |
+| ----------------------------------------- | ---------------------------- | --------------------------- |
+| Fewer than 11 bytes left                  | `damaged: truncated header`  | end of file (nothing after) |
+| `decodeHeader` rejects the header         | `damaged: impossible header` | **this offset**             |
+| Record would run past the end of the file | `damaged: truncated record`  | end of file                 |
+| CRC mismatch                              | `damaged: checksum mismatch` | end of this record          |
+| All fine                                  | `record`                     | —                           |
+
+`restStartsAt` answers: **from where must everything be zeros for this to count as a torn tail?**
+
+- A **cut-off** header or record reaches the end of the file by definition, so nothing has to be
+  checked (`size`).
+- For an **impossible header**, we can't trust its lengths, so we don't know where this record
+  would end. The only safe test is that **everything from this offset** is zero, which also
+  covers a tail of pure zero padding, since a zero header has type 0 and is impossible.
+- For a **checksum mismatch**, the lengths were plausible, so we know where the record ends; what
+  follows it must be zero.
+
+`try / catch` around `decodeHeader`: only a `CorruptionError` means "bad header". Any other error
+(a real I/O error, a bug) is re-thrown, never mistaken for damage.
+
+**`replayLog`: the loop**
+
+- A good record is applied to the index exactly as in Stage 2.
+- A damaged record: if `isZeroRange(restStartsAt, size)` is true, it's a **torn tail**: stop and
+  return `validEnd: offset`, the start of the damaged record. Otherwise throw `CorruptionError`,
+  saying what was wrong, where, and that more data follows.
+- `replayLog` **never modifies the file**. It only reports. Deciding to cut is `open`'s job, which
+  keeps this function easy to test and safe to call.
+
+### File 5: `kv.ts` (changed)
+
+**Why.** `open` now repairs a torn tail and fsyncs the directory of a new log; `get` verifies
+every read; and the database reports what recovery did.
+
+```ts
+import { mkdir, open as openFile, type FileHandle } from "node:fs/promises";
+import path from "node:path";
+import { CorruptionError, DatabaseClosedError, StorageError } from "./errors.js";
+import { fsyncDirectory, readExactly, writeAll } from "./io.js";
+import { type KeyDir, mapKey } from "./keydir.js";
+import { validateKey, validateValue } from "./limits.js";
+import { HEADER_SIZE, RecordType, decodeRecord, encodeRecord } from "./record.js";
+import { replayLog } from "./recovery.js";
+
+/** The single log file. Numbered so Stage 4 can add more segment files. */
+const LOG_FILE = "000001.log";
+
+export type SyncMode = "always" | "none";
+
+export interface KVOptions {
+  /** "always" (default): fsync before each write resolves. "none": let the OS decide. */
+  sync?: SyncMode;
+}
+
+/** What `open()` had to repair after a crash. */
+export interface RecoveryReport {
+  /** Bytes of torn tail cut off the end of the log (0 after a clean shutdown). */
+  truncatedBytes: number;
+}
+
+export class KV {
+  readonly #dir: string;
+  readonly #file: FileHandle;
+  readonly #sync: SyncMode;
+  readonly #index: KeyDir;
+  readonly #recovery: RecoveryReport;
+  /** Byte offset where the next record goes (= the file's size). */
+  #end: number;
+  /** Writes run one at a time: each one waits for this promise. */
+  #queue: Promise<unknown> = Promise.resolve();
+  /** Set when a write or fsync fails. After that, every write is refused. */
+  #failure: StorageError | undefined;
+  #closed = false;
+
+  private constructor(
+    dir: string,
+    file: FileHandle,
+    sync: SyncMode,
+    index: KeyDir,
+    end: number,
+    recovery: RecoveryReport,
+  ) {
+    this.#dir = dir;
+    this.#file = file;
+    this.#sync = sync;
+    this.#index = index;
+    this.#end = end;
+    this.#recovery = recovery;
+  }
+
+  /**
+   * Opens the database in `dir` (creating it if needed), repairs a torn tail left by a crash,
+   * and rebuilds the index from the log.
+   */
+  static async open(dir: string, options: KVOptions = {}): Promise<KV> {
+    await mkdir(dir, { recursive: true });
+    const logPath = path.join(dir, LOG_FILE);
+    const { file, created } = await openLog(logPath);
+    try {
+      // A brand-new file's name lives in the directory, which needs its own fsync.
+      if (created) await fsyncDirectory(dir);
+
+      const { index, validEnd, fileSize } = await replayLog(file);
+      const truncatedBytes = fileSize - validEnd;
+      if (truncatedBytes > 0) {
+        // Cut the torn tail off and make the cut durable BEFORE any new write is appended.
+        await truncateDurably(logPath, validEnd);
+      }
+      return new KV(dir, file, options.sync ?? "always", index, validEnd, { truncatedBytes });
+    } catch (err) {
+      await file.close(); // don't leak the open file if opening fails
+      throw err;
+    }
+  }
+
+  get dir(): string {
+    return this.#dir;
+  }
+
+  /** What `open()` repaired. */
+  get recovery(): RecoveryReport {
+    return { ...this.#recovery };
+  }
+
+  async get(key: Buffer): Promise<Buffer | undefined> {
+    this.#ensureOpen();
+    validateKey(key);
+    const k = mapKey(key);
+    const entry = this.#index.get(k);
+    if (entry === undefined) return undefined;
+
+    // Read the WHOLE record (not just the value) so its checksum and key can be verified.
+    const recordOffset = entry.valueOffset - HEADER_SIZE - key.length;
+    const record = Buffer.alloc(HEADER_SIZE + key.length + entry.valueSize);
+    await readExactly(this.#file, record, recordOffset);
+
+    const decoded = decodeRecord(record, recordOffset);
+    if (decoded.type !== RecordType.Set || mapKey(decoded.key) !== k) {
+      throw new CorruptionError(`index points at the wrong record at offset ${recordOffset}`);
+    }
+    // `value` is a view into `record`, a Buffer nobody else holds, so no copy is needed.
+    return decoded.value;
+  }
+
+  async set(key: Buffer, value: Buffer): Promise<void> {
+    this.#ensureOpen();
+    validateKey(key);
+    validateValue(value);
+    // Take everything we need from the caller's Buffers NOW, before any await.
+    const k = mapKey(key);
+    const record = encodeRecord(RecordType.Set, key, value);
+    const valueStart = HEADER_SIZE + key.length;
+    const valueSize = value.length;
+
+    await this.#enqueue(async () => {
+      const offset = await this.#append(record);
+      this.#index.set(k, { valueOffset: offset + valueStart, valueSize });
+    });
+  }
+
+  async delete(key: Buffer): Promise<boolean> {
+    this.#ensureOpen();
+    validateKey(key);
+    const k = mapKey(key);
+    const tombstone = encodeRecord(RecordType.Delete, key, Buffer.alloc(0));
+
+    return this.#enqueue(async () => {
+      // Checked inside the queue, so any set() queued before us has already happened.
+      if (!this.#index.has(k)) return false;
+      await this.#append(tombstone);
+      this.#index.delete(k);
+      return true;
+    });
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await this.#queue; // let writes that were already queued finish
+    await this.#file.close();
+  }
+
+  #ensureOpen(): void {
+    if (this.#closed) throw new DatabaseClosedError();
+  }
+
+  /** Runs `task` after every task queued before it has finished. */
+  #enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.#queue.then(task);
+    // The next task waits for this one whether it succeeds or fails.
+    this.#queue = result.catch(() => undefined);
+    return result;
+  }
+
+  /** Appends one record (and fsyncs, if configured). Returns the offset it was written at. */
+  async #append(record: Buffer): Promise<number> {
+    if (this.#failure) throw this.#failure;
+    const offset = this.#end;
+    try {
+      await writeAll(this.#file, record);
+      if (this.#sync === "always") await this.#file.sync();
+    } catch (err) {
+      // The end of the file is now unknown, and a failed fsync can't safely be retried.
+      this.#failure = new StorageError("write failed; database is read-only until reopened", err);
+      throw this.#failure;
+    }
+    this.#end += record.length;
+    return offset;
+  }
+}
+
+/**
+ * Cuts the file at `length` and fsyncs the cut.
+ * Uses its own read-write handle: on Windows, an append-mode handle may only add data at the end,
+ * and truncating through it fails with EPERM.
+ */
+async function truncateDurably(file: string, length: number): Promise<void> {
+  const handle = await openFile(file, "r+");
+  try {
+    await handle.truncate(length);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Opens the log for reading and appending, and reports whether this call created it.
+ * "ax+" creates the file but fails if it exists, so the answer can't be wrong even if two
+ * processes race (unlike checking with exists() first).
+ */
+async function openLog(file: string): Promise<{ file: FileHandle; created: boolean }> {
+  try {
+    return { file: await openFile(file, "ax+"), created: true };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    return { file: await openFile(file, "a+"), created: false };
+  }
+}
+```
+
+**What changed, from top to bottom**
+
+- `IndexEntry` and `mapKey` moved to `keydir.ts`; `loadIndex` became `replayLog` in `recovery.ts`.
+- **`RecoveryReport` and the `recovery` getter.** After `open`, `db.recovery.truncatedBytes` says
+  how many bytes of torn tail were cut off (0 after a clean shutdown). The getter returns a
+  **copy** (`{ ...this.#recovery }`), so callers can't modify the database's own record. The
+  dashboard in Stage 8 can show it.
+- **`open`, step by step**
+  1. `openLog` opens the log **and** reports whether it was just created.
+  2. If created: `fsyncDirectory(dir)`, so the new file's name survives a power cut.
+  3. `replayLog(file)` rebuilds the index and finds `validEnd`.
+  4. If `fileSize - validEnd > 0`: `truncateDurably(logPath, validEnd)` cuts the tail off **and
+     fsyncs the cut**, before the database is returned, so before any new write can be appended
+     after the garbage.
+  5. `#end` starts at `validEnd`, the true end of the good data.
+  6. On any failure, the file is closed before the error is passed on, as in Stage 2.
+- **`get`, now verified**
+  - The index stores where the **value** starts. The record starts `HEADER_SIZE + key.length`
+    bytes earlier, since we know the key's length from the key we were given.
+  - One read of the whole record, then `decodeRecord` checks the header, size and CRC.
+  - Two more checks: the record must be a **SET** (the index should never point at a tombstone),
+    and its key must be **the key we asked for**. If either fails, the index is pointing at the
+    wrong place: a bug or damage, reported as `CorruptionError`.
+  - It compares `mapKey(decoded.key) !== k`, using `k` computed **before** the `await`. If it
+    used `key` again after the read, a caller changing their Buffer meanwhile would cause a false
+    corruption error.
+  - It returns `decoded.value`, a view into `record`. `record` is a fresh Buffer only `get` ever
+    held, so the caller owns it: still no copy needed.
+- **`truncateDurably(file, length)`**: opens its **own** handle in `"r+"` (read and write, no
+  append), truncates, fsyncs, closes.
+  - **Why a separate handle?** Found by the tests on Windows: truncating through the log's
+    append-mode handle fails with `EPERM`. On Windows, append mode grants only the permission to
+    **add** data at the end, not the general write permission that truncation needs. Linux
+    allows it, so code tested only on Linux would have broken on Windows. This is exactly why CI
+    runs on both.
+- **`openLog(file)`**
+  - First tries `"ax+"`: `a` append, `x` **exclusive** (fail if the file exists), `+` read. If it
+    succeeds, we created the file.
+  - If it fails with `EEXIST`, the file already existed: open it normally with `"a+"`.
+  - **Why not `exists()` then `open()`?** Between the check and the open, another process could
+    create the file: a "time-of-check to time-of-use" race. Asking the OS to create-or-fail in one
+    step can't be wrong.
+  - `(err as NodeJS.ErrnoException).code`: Node's file errors carry a `code` like `"EEXIST"` or
+    `"ENOENT"`. Any other error is re-thrown.
+
+### File 6: `index.ts` (changed)
+
+```ts
+export { KV, type KVOptions, type RecoveryReport, type SyncMode } from "./kv.js";
+export { MAX_KEY_SIZE, MAX_VALUE_SIZE } from "./limits.js";
+export {
+  KVError,
+  InvalidKeyError,
+  ValueTooLargeError,
+  DatabaseClosedError,
+  CorruptionError,
+  StorageError,
+  type KVErrorCode,
+} from "./errors.js";
+```
+
+- Adds `type RecoveryReport`, so callers can type the result of `db.recovery`.
+
+### The tests
+
+| File                       | Tests | What it proves                                                                                                                                                                                               |
+| -------------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `test/recovery.test.ts`    | 9     | Torn tails are cut (every byte cut of the last record, zero padding, bad CRC); new writes after recovery; middle damage and garbage are reported with the file untouched; damaged values are caught by `get` |
+| `test/crash/crash.test.ts` | 1     | Kills a writer process 5 times at random moments; every acknowledged write survives                                                                                                                          |
+| `test/persistence.test.ts` | 16    | The Stage 2 "damaged log file" tests were **removed**: they required `open` to fail on a torn record, the exact rule Stage 3 changes                                                                         |
+
+**The crash test's writer** (`test/crash/writer.mjs`) runs in a separate process:
+
+```js
+// Child process for the crash test. Writes forever, printing the number of each acknowledged
+// write, until the parent kills it. It uses the compiled engine (dist/), so build first.
+import { KV } from "../../dist/index.js";
+
+const [dir, round] = process.argv.slice(2);
+const db = await KV.open(dir, { sync: "always" });
+
+for (let i = 0; ; i++) {
+  await db.set(Buffer.from(`r${round}-k${i}`), Buffer.from(`value-${round}-${i}`));
+  await db.set(Buffer.from(`counter-r${round}`), Buffer.from(String(i)));
+  // Both writes have resolved: they are acknowledged, so report them.
+  process.stdout.write(`${i}\n`);
+}
+```
+
+- It imports the **compiled** engine from `dist/`, because a plain Node process can't run our
+  TypeScript sources directly. The crash test builds the engine first.
+- Each loop sets a unique key and overwrites a counter, then prints the loop number. A number is
+  printed only after **both** `set`s resolved, so "printed" means "acknowledged".
+
+**The crash test** (`test/crash/crash.test.ts`):
+
+```ts
+import { execFileSync, spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { beforeAll, describe, expect, it } from "vitest";
+import { KV } from "../../src/index.js";
+import { b, makeTempDir, removeDir } from "../helpers.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const packageRoot = path.resolve(here, "../..");
+const writerScript = path.join(here, "writer.mjs");
+
+beforeAll(() => {
+  // The child process runs the compiled engine in dist/, so compile it first.
+  const require = createRequire(import.meta.url);
+  const tsc = path.join(path.dirname(require.resolve("typescript/package.json")), "bin", "tsc");
+  execFileSync(process.execPath, [tsc, "-p", path.join(packageRoot, "tsconfig.build.json")]);
+}, 120_000);
+
+/**
+ * Starts the writer, waits for its first acknowledged write, then kills it at a random moment.
+ * Returns the numbers of every write it acknowledged before dying.
+ */
+async function runAndKill(dir: string, round: number): Promise<number[]> {
+  const child = spawn(process.execPath, [writerScript, dir, String(round)], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const acked: number[] = [];
+  let partialLine = "";
+  // "close" fires after the process exited AND its output was fully read.
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.on("data", (chunk: Buffer) => {
+      const lines = (partialLine + chunk.toString()).split("\n");
+      partialLine = lines.pop() ?? "";
+      for (const line of lines) acked.push(Number(line));
+      if (acked.length > 0) resolve();
+    });
+    child.once("exit", (code) => reject(new Error(`writer exited on its own (code ${code})`)));
+  });
+
+  await sleep(20 + Math.random() * 150);
+  child.kill("SIGKILL"); // no cleanup, no close(): like pulling the plug on the process
+  await closed;
+  return acked;
+}
+
+describe("crash test: killing a writer process", () => {
+  it("keeps every acknowledged write across 5 kills", async () => {
+    const dir = await makeTempDir();
+    try {
+      const ackedByRound = new Map<number, number[]>();
+      for (let round = 0; round < 5; round++) {
+        // Each round reopens the same folder, so it also recovers from the previous kill.
+        ackedByRound.set(round, await runAndKill(dir, round));
+      }
+
+      const db = await KV.open(dir, { sync: "none" });
+      try {
+        for (const [round, acked] of ackedByRound) {
+          for (const i of acked) {
+            expect(await db.get(b(`r${round}-k${i}`))).toEqual(b(`value-${round}-${i}`));
+          }
+          // The counter may be one ahead (written, but killed before the ack was printed).
+          const counter = Number((await db.get(b(`counter-r${round}`)))?.toString());
+          expect(counter).toBeGreaterThanOrEqual(Math.max(...acked));
+        }
+      } finally {
+        await db.close();
+      }
+    } finally {
+      await removeDir(dir);
+    }
+  }, 120_000);
+});
+```
+
+- `beforeAll` compiles the engine by running TypeScript's own compiler with the current Node
+  (`process.execPath`), which works the same on Windows and Linux without a shell.
+- `runAndKill` starts the writer, collects the numbers it prints, waits for at least one, waits a
+  random 20–170 ms, then `kill("SIGKILL")`: the process dies instantly with no cleanup. On
+  Windows, Node translates this to `TerminateProcess`.
+  - Output arrives in chunks that don't respect line boundaries, so an incomplete last line is
+    kept in `partialLine` until the rest arrives.
+  - It waits for `"close"`, not `"exit"`: `close` fires only after all the output has been read,
+    so no acknowledged numbers are lost.
+- Five rounds use the **same** folder, so every round after the first also has to recover from
+  the previous kill.
+- Then every acknowledged key must have its exact value, and each counter must be at least the
+  last acknowledged number. It may be one higher: written, but killed before the number was
+  printed.
+
+**Checked by breaking the code on purpose:**
+
+| Deliberate bug                            | Tests that caught it                                       |
+| ----------------------------------------- | ---------------------------------------------------------- |
+| Treat **all** damage as a torn tail       | Middle damage and garbage are no longer reported (2 tests) |
+| Find the torn tail but don't cut it off   | Every-byte cut test; new writes after recovery (2 tests)   |
+| `get` returns the value without verifying | The damaged-value test                                     |
+
+**An honest observation:** the kill test passes even against the Stage 2 code, which has no
+recovery at all. Killing a process almost never tears a record (the OS still holds everything that
+was written), so the crash test checks "acknowledged writes survive a process crash", and the
+fault-injection tests check the tail repair. Neither simulates a real power cut.
+
+## Code review: round 1 (my version)
+
+Result when first submitted: **4 of 6 test files could not load**; only the 10 tests in the other
+two ran, so the summary line "10 passed" hid 49 tests that never ran. 79 typecheck errors and 9
+lint errors, all from one cause.
+
+| #   | File           | Severity | Finding                                                                          | Status |
+| --- | -------------- | -------- | -------------------------------------------------------------------------------- | ------ |
+| 1   | `kv.ts:110`    | Blocker  | `set`, `delete`, `close`, `#ensureOpen`, `#enqueue`, `#append` missing           | Fixed  |
+| 2   | `record.ts:82` | Nit      | Size-mismatch message says "truncated record"; the bytes may be too many as well | Fixed  |
+| 3   | 5 files        | Style    | Not Prettier-formatted                                                           | Fixed  |
+
+All three were fixed by the mentor on request. The six members were restored **exactly as
+committed in Stage 2**, copied from git (`git show HEAD:packages/engine/src/kv.ts`), not
+retyped; the message became "record size does not match its header"; the files were
+formatted. Result: **59 / 59 tests passing in all 6 test files**, `pnpm check` green.
+
+**Finding 1, and whose fault it was.** The mentor's walkthrough showed `kv.ts` with the six
+unchanged members replaced by a comment, `// set, delete, close, #ensureOpen, #enqueue and
+#append: UNCHANGED from Stage 2.`, and that comment was copied as the code. That was a
+presentation mistake by the mentor: walkthroughs now always show complete files. Every error came
+from it: `get` calls the missing `#ensureOpen` (so the file can't load), the tests call the
+missing methods, and the fields and imports those methods used became "unused".
+
+**Hint given:** don't retype. The Stage 2 code is committed, so
+`git show HEAD:packages/engine/src/kv.ts` prints it, and the six members can be copied back.
+Git is the backup.
+
+**What was right:** `recovery.ts` in full (the hardest file of the stage: `restStartsAt`,
+re-throwing non-corruption errors, the torn-tail check); `io.ts` (`isZeroRange`,
+`fsyncDirectory` with `finally`); `keydir.ts`; and everything present in `kv.ts` (repair
+before any write, verified `get` comparing against `k`, `truncateDurably`, `openLog`).
+
+**Lesson.** Read the **Test Files** line, not just the **Tests** line: "10 passed" with "4 failed"
+files means most tests never ran.
+
+## Questions and answers
+
+**Q3.1 — (Answered)** _"After a crash, `open()` finds a record whose checksum is wrong. How do you
+decide whether it's safe to drop it?"_
+
+_Model answer (written by the mentor: rephrase it in your own words before an interview):_
+
+**By where it is, not by what it is.** A bad checksum looks the same whether it came from a crash
+or from a failing disk, so the CRC alone can't tell. Its position can:
+
+- In an append-only log, a crash can only interrupt the **last** write. With `sync: "always"`,
+  `set()` resolves only after `fsync`, so the record being written at the moment of the crash was
+  **never acknowledged**. Dropping it breaks no promise.
+- So: a bad record is a **torn tail** if nothing but zero bytes (or nothing at all) follows it.
+  Then truncating it is safe.
+- If **real data follows** the bad record, later writes were appended after it, so it was once
+  complete, and probably acknowledged long ago. Something damaged it afterwards (bit rot, a bad
+  sector). Dropping it, or everything after it, would silently lose acknowledged data, so we
+  report `CorruptionError` and let a human decide.
+- We deliberately err on the safe side: a torn tail followed by non-zero garbage is also reported
+  as corruption, because we can't prove it's harmless.
+
+**Q3.2 — (Answered)** _"Why must recovery truncate and fsync the file before accepting new writes?"_
+
+_Model answer (written by the mentor: rephrase it in your own words before an interview):_
+
+**Truncate first,** or new records are appended **after** the garbage. The next `open()` then finds
+damage followed by valid data, which by our own rule is corruption, so the database refuses to
+start, even though nothing acknowledged was ever damaged. (With a looser policy it would be worse:
+cutting at the garbage would delete the new, acknowledged writes.) Our `#end` offset must also
+match the real end of the file, or every new index entry would point to the wrong place.
+
+**Fsync the cut,** because truncation is just another change in the OS's memory until it's flushed.
+If the machine crashed right after `open()` without that `fsync`, the new records we appended (and
+fsynced) could survive while the truncation is lost, bringing the garbage back, now in the middle
+of the file. Making the cut durable **before** accepting writes means the file on disk is always in
+a state recovery understands.
+
+**Q3.3 — (Answered)** _"Your crash test kills the process with SIGKILL. What does that prove, and what
+doesn't it prove?"_
+
+_Model answer (written by the mentor: rephrase it in your own words before an interview):_
+
+**What it proves:**
+
+- Every write acknowledged before the process died is there after reopening, at five random kill
+  points.
+- Reopening after an abrupt kill works, repeatedly, on the same folder.
+- We never acknowledge a write before it has at least been handed to the operating system.
+
+**What it does not prove:**
+
+- **Power loss or an OS crash.** A killed process doesn't take the OS page cache with it: data
+  handed over with `write()` survives even if it was never fsynced. So the test would pass with
+  `sync: "none"` too, and it passed against the Stage 2 code, which had no recovery at all. **It
+  doesn't test that `fsync` is called.**
+- **Torn records.** A process kill almost never tears a record, so the tail-repair code is rarely
+  exercised. The fault-injection tests (every-byte cuts, zero padding, bit flips) cover that.
+- **Disk errors** (the `StorageError` path) and **lying disks** that acknowledge a flush early.
+
+**How to go further:** a virtual machine whose power is cut, Linux's `dm-flakey` (a disk that
+drops writes on demand), or research tools such as ALICE and CrashMonkey that replay every possible
+crash state of a file system.

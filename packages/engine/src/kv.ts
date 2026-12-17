@@ -1,9 +1,11 @@
 import { mkdir, open as openFile, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { CorruptionError, DatabaseClosedError, StorageError } from "./errors.js";
-import { readExactly, writeAll } from "./io.js";
+import { fsyncDirectory, readExactly, writeAll } from "./io.js";
+import { type KeyDir, mapKey } from "./keydir.js";
 import { validateKey, validateValue } from "./limits.js";
-import { HEADER_SIZE, RecordType, decodeHeader, encodeRecord, expectedCrc } from "./record.js";
+import { HEADER_SIZE, RecordType, decodeRecord, encodeRecord } from "./record.js";
+import { replayLog } from "./recovery.js";
 
 /** The single log file. Numbered so Stage 4 can add more segment files. */
 const LOG_FILE = "000001.log";
@@ -15,21 +17,18 @@ export interface KVOptions {
   sync?: SyncMode;
 }
 
-/** Where a key's current value lives in the log. */
-interface IndexEntry {
-  valueOffset: number;
-  valueSize: number;
-}
-
-function mapKey(key: Buffer): string {
-  return key.toString("latin1");
+/** What `open()` had to repair after a crash. */
+export interface RecoveryReport {
+  /** Bytes of torn tail cut off the end of the log (0 after a clean shutdown). */
+  truncatedBytes: number;
 }
 
 export class KV {
   readonly #dir: string;
   readonly #file: FileHandle;
   readonly #sync: SyncMode;
-  readonly #index: Map<string, IndexEntry>;
+  readonly #index: KeyDir;
+  readonly #recovery: RecoveryReport;
   /** Byte offset where the next record goes (= the file's size). */
   #end: number;
   /** Writes run one at a time: each one waits for this promise. */
@@ -42,26 +41,39 @@ export class KV {
     dir: string,
     file: FileHandle,
     sync: SyncMode,
-    index: Map<string, IndexEntry>,
+    index: KeyDir,
     end: number,
+    recovery: RecoveryReport,
   ) {
     this.#dir = dir;
     this.#file = file;
     this.#sync = sync;
     this.#index = index;
     this.#end = end;
+    this.#recovery = recovery;
   }
 
-  /** Opens the database in `dir` (creating it if needed) and rebuilds the index from the log. */
+  /**
+   * Opens the database in `dir` (creating it if needed), repairs a torn tail left by a crash,
+   * and rebuilds the index from the log.
+   */
   static async open(dir: string, options: KVOptions = {}): Promise<KV> {
     await mkdir(dir, { recursive: true });
-    // "a+": we can read anywhere, and every write goes to the end. Creates the file if missing.
-    const file = await openFile(path.join(dir, LOG_FILE), "a+");
+    const logPath = path.join(dir, LOG_FILE);
+    const { file, created } = await openLog(logPath);
     try {
-      const { index, end } = await loadIndex(file);
-      return new KV(dir, file, options.sync ?? "always", index, end);
+      // A brand-new file's name lives in the directory, which needs its own fsync.
+      if (created) await fsyncDirectory(dir);
+
+      const { index, validEnd, fileSize } = await replayLog(file);
+      const truncatedBytes = fileSize - validEnd;
+      if (truncatedBytes > 0) {
+        // Cut the torn tail off and make the cut durable BEFORE any new write is appended.
+        await truncateDurably(logPath, validEnd);
+      }
+      return new KV(dir, file, options.sync ?? "always", index, validEnd, { truncatedBytes });
     } catch (err) {
-      await file.close(); // don't leak the open file if loading fails
+      await file.close(); // don't leak the open file if opening fails
       throw err;
     }
   }
@@ -70,15 +82,29 @@ export class KV {
     return this.#dir;
   }
 
+  /** What `open()` repaired. */
+  get recovery(): RecoveryReport {
+    return { ...this.#recovery };
+  }
+
   async get(key: Buffer): Promise<Buffer | undefined> {
     this.#ensureOpen();
     validateKey(key);
-    const entry = this.#index.get(mapKey(key));
+    const k = mapKey(key);
+    const entry = this.#index.get(k);
     if (entry === undefined) return undefined;
-    // A fresh Buffer nobody else holds, so no copy-out is needed any more.
-    const value = Buffer.alloc(entry.valueSize);
-    await readExactly(this.#file, value, entry.valueOffset);
-    return value;
+
+    // Read the WHOLE record (not just the value) so its checksum and key can be verified.
+    const recordOffset = entry.valueOffset - HEADER_SIZE - key.length;
+    const record = Buffer.alloc(HEADER_SIZE + key.length + entry.valueSize);
+    await readExactly(this.#file, record, recordOffset);
+
+    const decoded = decodeRecord(record, recordOffset);
+    if (decoded.type !== RecordType.Set || mapKey(decoded.key) !== k) {
+      throw new CorruptionError(`index points at the wrong record at offset ${recordOffset}`);
+    }
+    // `value` is a view into `record`, a Buffer nobody else holds, so no copy is needed.
+    return decoded.value;
   }
 
   async set(key: Buffer, value: Buffer): Promise<void> {
@@ -148,39 +174,31 @@ export class KV {
   }
 }
 
-/** Reads the whole log from the start and replays every record into a new index. */
-async function loadIndex(
-  file: FileHandle,
-): Promise<{ index: Map<string, IndexEntry>; end: number }> {
-  const { size } = await file.stat();
-  const index = new Map<string, IndexEntry>();
-  const header = Buffer.alloc(HEADER_SIZE);
-  let offset = 0;
-
-  while (offset < size) {
-    if (size - offset < HEADER_SIZE) {
-      throw new CorruptionError(`truncated record header at offset ${offset}`);
-    }
-    await readExactly(file, header, offset);
-    const { crc, type, keyLength, valueLength } = decodeHeader(header, offset);
-
-    const recordSize = HEADER_SIZE + keyLength + valueLength;
-    if (offset + recordSize > size) {
-      throw new CorruptionError(`truncated record at offset ${offset}`);
-    }
-    const body = Buffer.alloc(keyLength + valueLength);
-    await readExactly(file, body, offset + HEADER_SIZE);
-    if (expectedCrc(header, body) !== crc) {
-      throw new CorruptionError(`checksum mismatch at offset ${offset}`);
-    }
-
-    const k = mapKey(body.subarray(0, keyLength));
-    if (type === RecordType.Set) {
-      index.set(k, { valueOffset: offset + HEADER_SIZE + keyLength, valueSize: valueLength });
-    } else {
-      index.delete(k);
-    }
-    offset += recordSize;
+/**
+ * Cuts the file at `length` and fsyncs the cut.
+ * Uses its own read-write handle: on Windows, an append-mode handle may only add data at the end,
+ * and truncating through it fails with EPERM.
+ */
+async function truncateDurably(file: string, length: number): Promise<void> {
+  const handle = await openFile(file, "r+");
+  try {
+    await handle.truncate(length);
+    await handle.sync();
+  } finally {
+    await handle.close();
   }
-  return { index, end: size };
+}
+
+/**
+ * Opens the log for reading and appending, and reports whether this call created it.
+ * "ax+" creates the file but fails if it exists, so the answer can't be wrong even if two
+ * processes race (unlike checking with exists() first).
+ */
+async function openLog(file: string): Promise<{ file: FileHandle; created: boolean }> {
+  try {
+    return { file: await openFile(file, "ax+"), created: true };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    return { file: await openFile(file, "a+"), created: false };
+  }
 }

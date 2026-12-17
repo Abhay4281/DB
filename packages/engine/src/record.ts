@@ -64,3 +64,25 @@ export function decodeHeader(header: Buffer, position: number): RecordHeader {
 export function expectedCrc(header: Buffer, body: Buffer): number {
   return crc32(body, crc32(header.subarray(TYPE_OFFSET, HEADER_SIZE)));
 }
+
+export interface DecodedRecord {
+  type: RecordType;
+  key: Buffer;
+  value: Buffer;
+}
+
+//checks and decods one complete record header + key + value read from position
+//throws corruption error if the record is invalid
+
+export function decodeRecord(record: Buffer, position: number): DecodedRecord {
+  const header = record.subarray(0, HEADER_SIZE);
+  const { crc, type, keyLength, valueLength } = decodeHeader(header, position);
+  if (record.length !== HEADER_SIZE + keyLength + valueLength) {
+    throw new CorruptionError(`record size does not match its header at offset ${position}`);
+  }
+  const body = record.subarray(HEADER_SIZE);
+  if (expectedCrc(header, body) !== crc) {
+    throw new CorruptionError(`checksum mismatch at offset ${position}`);
+  }
+  return { type, key: body.subarray(0, keyLength), value: body.subarray(keyLength) };
+}
