@@ -1,28 +1,82 @@
 #!/usr/bin/env node
-// Runs the server: node packages/server/dist/main.js --dir ./data --port 7379
+// Runs the server: node packages/server/dist/main.js [--dir ./data] [--port 7379] [--help]
+// Every option is also an environment variable (KVDB_PORT=7379): flags win (ADR-0012).
 import path from "node:path";
-import { parseArgs } from "node:util";
+import { ConfigError, type Spec, formatHelp, loadConfig } from "@kvdb/config";
 import { KV } from "@kvdb/engine";
-import { DEFAULT_HOST, DEFAULT_PORT, KVServer } from "./server.js";
+import {
+  DEFAULT_HOST,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_MAX_CONNECTIONS,
+  DEFAULT_PORT,
+  KVServer,
+} from "./server.js";
 
-const { values } = parseArgs({
-  options: {
-    dir: { type: "string", default: "./data" },
-    host: { type: "string", default: DEFAULT_HOST },
-    port: { type: "string", default: String(DEFAULT_PORT) },
+const spec = {
+  dir: { type: "string", env: "KVDB_DIR", default: "./data", help: "Data directory." },
+  host: {
+    type: "string",
+    env: "KVDB_HOST",
+    default: DEFAULT_HOST,
+    help: "Address to listen on. 0.0.0.0 accepts connections from other machines.",
   },
-});
+  port: {
+    type: "integer",
+    env: "KVDB_PORT",
+    default: DEFAULT_PORT,
+    min: 0,
+    max: 65535,
+    help: "Port to listen on (0: any free port).",
+  },
+  sync: {
+    type: "choice",
+    env: "KVDB_SYNC",
+    default: "always",
+    choices: ["always", "none"],
+    help: "always: fsync before replying OK. none: faster, recent writes can be lost in a crash.",
+  },
+  "max-connections": {
+    type: "integer",
+    env: "KVDB_MAX_CONNECTIONS",
+    default: DEFAULT_MAX_CONNECTIONS,
+    min: 1,
+    max: 1_000_000,
+    help: "Connections open at once; more are refused with an error.",
+  },
+  "idle-timeout": {
+    type: "integer",
+    env: "KVDB_IDLE_TIMEOUT",
+    default: DEFAULT_IDLE_TIMEOUT_MS / 1000,
+    min: 0,
+    max: 7 * 24 * 3600,
+    help: "Seconds before a silent connection is closed (0: never).",
+  },
+} satisfies Spec;
 
-const port = Number(values.port);
-if (!Number.isInteger(port) || port < 0 || port > 65535) {
-  throw new Error(`--port must be a number from 0 to 65535, got "${values.port}"`);
+const argv = process.argv.slice(2);
+if (argv.includes("--help") || argv.includes("-h")) {
+  console.log(formatHelp("usage: kvdb-server [options]", spec));
+  process.exit(0);
+}
+let values;
+try {
+  values = loadConfig(spec, { argv });
+} catch (err) {
+  if (!(err instanceof ConfigError)) throw err;
+  console.error(`kvdb-server: ${err.message} (see --help)`);
+  process.exit(2);
 }
 
-const db = await KV.open(values.dir);
+const db = await KV.open(values.dir, { sync: values.sync === "none" ? "none" : "always" });
 if (db.recovery.truncatedBytes > 0) {
   console.log(`recovered from a crash: cut ${db.recovery.truncatedBytes} bytes of torn tail`);
 }
-const server = await KVServer.start(db, { host: values.host, port });
+const server = await KVServer.start(db, {
+  host: values.host,
+  port: values.port,
+  maxConnections: values["max-connections"],
+  idleTimeoutMs: values["idle-timeout"] * 1000,
+});
 console.log(`kvdb listening on ${values.host}:${server.port}, data in ${path.resolve(values.dir)}`);
 
 let stopping = false;

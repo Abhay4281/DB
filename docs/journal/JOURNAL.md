@@ -15,19 +15,19 @@ each stage together with their answers.
 - The journal is updated at the end of every stage. The PDF is generated from
   `docs/journal/JOURNAL.md` with `pnpm journal:pdf`.
 
-| Stage | Title                      | Status      |
-| ----- | -------------------------- | ----------- |
-| 0     | Planning, tooling and CI   | **Done**    |
-| 1     | Engine API (in-memory)     | **Done**    |
-| 2     | Append-only log            | **Done**    |
-| 3     | Crash recovery             | **Done**    |
-| 4     | Segments and compaction    | **Done**    |
-| 5     | TCP server and protocol    | **Done**    |
-| 6     | CLI                        | **Done**    |
-| 7     | Metrics and benchmarks     | **Done**    |
-| 8     | Dashboard                  | **Done**    |
-| 9     | Docker and CI hardening    | Not started |
-| E1–E6 | Extras (TTL → replication) | Not started |
+| Stage | Title                      | Status          |
+| ----- | -------------------------- | --------------- |
+| 0     | Planning, tooling and CI   | **Done**        |
+| 1     | Engine API (in-memory)     | **Done**        |
+| 2     | Append-only log            | **Done**        |
+| 3     | Crash recovery             | **Done**        |
+| 4     | Segments and compaction    | **Done**        |
+| 5     | TCP server and protocol    | **Done**        |
+| 6     | CLI                        | **Done**        |
+| 7     | Metrics and benchmarks     | **Done**        |
+| 8     | Dashboard                  | **Done**        |
+| 9     | Docker and CI hardening    | **In progress** |
+| E1–E6 | Extras (TTL → replication) | Not started     |
 
 <div class="page-break"></div>
 
@@ -15307,3 +15307,2077 @@ counters, and whoever reads them computes rates.
 
 The same subtraction gives commits per second and writes per commit over the window, which makes
 Stage 7's group commit visible live.
+
+# 12. Stage 9 — Docker and CI hardening
+
+**Status:** In progress. Branch: `stage-9-docker-ci`.
+
+## Goal
+
+Make kvdb something you can **run anywhere and trust in production-like conditions**:
+
+- **Docker:** one command (`docker compose up`) starts the database and the dashboard, with data
+  that survives restarts.
+- **Server limits:** the two protections deferred from Stage 5 (ADR-0008): a cap on connections
+  and idle timeouts.
+- **Configuration** that works the same from a terminal and from a container.
+- **CI hardening:** the pipeline tests what we ship (the image, a real crash), and is itself
+  harder to attack.
+
+## Concepts
+
+### 1. Containers, images and layers
+
+- A **container** is an ordinary process that the kernel isolates: it sees its own files, its
+  own network and its own process list. It is not a virtual machine: there is no second operating
+  system, so it starts in milliseconds and costs almost nothing.
+- An **image** is the read-only file system a container starts from: Node, our compiled code,
+  its dependencies. It is built from a `Dockerfile`, one instruction per **layer**.
+- **Layers are cached.** If a layer's inputs didn't change, Docker reuses it. So the order
+  matters: copy `package.json` and the lockfile, install dependencies, and only **then** copy
+  the source. Editing a `.ts` file then doesn't reinstall 500 packages.
+- **Multi-stage builds.** The first stage has compilers, dev dependencies and source; the final
+  stage copies only what runs (`dist/`, production dependencies, the exported page). The image
+  people pull is smaller and has less in it to attack.
+- **`.dockerignore`** keeps `node_modules`, data files and `.git` out of the build context, like
+  `.gitignore` does for commits.
+
+### 2. A database in a container: volumes, signals and users
+
+- **Volumes.** A container's own file system disappears with the container. The data directory
+  must be a **volume**: storage that Docker keeps outside the container and mounts back in. Lose
+  that and `docker compose down` deletes the database.
+- **fsync through layers of virtualisation.** On Linux, a named volume is a plain directory on
+  the host, and `fsync` means what it means. On Docker Desktop (Windows, macOS) the container runs
+  inside a small Linux VM, and folders shared from the host go through a file-sharing layer whose
+  durability promises are weaker. Named volumes live inside the VM's disk and are the safe choice.
+- **PID 1 and signals.** `docker stop` sends **SIGTERM** to the container's first process, waits
+  (10 s by default), then sends SIGKILL. Our server already shuts down cleanly on SIGTERM (Stage 5:
+  finish received commands, flush, close). But only if the signal **reaches** Node:
+  - in shell form (`CMD node main.js`), the first process is a shell that doesn't pass signals
+    on, so every stop becomes a kill after 10 s;
+  - PID 1 also has special duties (reaping finished child processes) that Node doesn't do.
+
+  The usual fix is the **exec form** (`CMD ["node", "main.js"]`) plus a tiny init process
+  (`tini`, or `docker run --init`) as PID 1.
+
+- **Don't run as root.** If someone breaks into the process, root in a container is much closer
+  to root on the host than it should be. Images create a plain user and switch to it.
+
+### 3. Networking: what `127.0.0.1` means inside a container
+
+Every container has its **own** loopback interface. A server listening on `127.0.0.1` inside a
+container accepts connections only from **inside that same container**: not from the host, not
+from the dashboard's container.
+
+- So in a container the server must listen on `0.0.0.0` (all interfaces of the container).
+- What the outside can reach is decided by **publishing** ports. `-p 7379:7379` publishes on all
+  of the host's interfaces, so other machines on the network can connect (and on Linux, Docker's
+  rules bypass the host firewall). `-p 127.0.0.1:7379:7379` publishes on the host's loopback only:
+  the same safety as before, moved one level out.
+- Containers in one **Compose** project share a private network and find each other by service
+  name: the dashboard connects to `kvdb:7379`, a name Docker's internal DNS resolves.
+- **The dashboard's Origin and Host checks** (Stage 8) compare against the address the
+  **browser** uses (`localhost:7380`), not the address the container listens on (`0.0.0.0`). In
+  a container, the dashboard has to be told its public address.
+
+### 4. Health checks and start order
+
+- A **health check** is a command Docker runs inside the container every few seconds. If it fails
+  several times, the container is marked unhealthy (and orchestrators restart it).
+- For a database, "the process is running" isn't enough: it may still be replaying a 1 GB log
+  (Stage 3). A good check asks the real question: does `PING` get `PONG`?
+- Compose's `depends_on: condition: service_healthy` starts the dashboard only once the database
+  answers. (The dashboard copes with the database being away anyway, Stage 8, but starting in
+  order avoids a burst of errors.)
+
+### 5. Limits: why a healthy server still needs them
+
+Every connection costs a file descriptor (the operating system's limit is often 1,024 or 65,536
+per process), some memory for buffers, and a slot in our metrics. Without limits:
+
+- **A buggy client** that opens a connection per request and never closes it eats all descriptors.
+  Then `accept` fails for everyone, and in the worst case the engine can't open a new segment
+  file: a client bug becomes a database outage.
+- **Abandoned connections** (a laptop closed mid-session, a NAT router that forgot the mapping)
+  stay open forever on the server side, because TCP sends nothing when nobody talks.
+- **Slowloris-style attacks** open many connections and keep each one barely alive.
+
+Two standard protections:
+
+- **A connection cap.** Redis's `maxclients` (default 10,000) accepts the connection, sends
+  `-ERR max number of clients reached` and closes it. Accept-then-refuse is better than not
+  accepting: the client gets a clear error instead of a hang.
+- **An idle timeout.** Close a connection that has sent nothing for N seconds. Redis's `timeout`
+  defaults to 0 (off), because some applications keep idle pools; many proxies use minutes.
+  A client that wants long idle periods sends `PING` now and then (a "keep-alive").
+
+### 6. Configuration: flags, environment variables, defaults
+
+The **twelve-factor app** guideline: configuration that changes between environments comes from
+the **environment**. Containers are configured with environment variables (`KVDB_PORT=7379`),
+people at a terminal prefer flags (`--port 7379`). The usual rule supports both, with a fixed
+order: **flag, then environment variable, then default**. Invalid values fail at start-up with a
+clear message, never later.
+
+### 7. Hardening the pipeline itself
+
+CI runs code from the repository with access to secrets and the ability to publish. It is an
+attack surface:
+
+- **Least privilege.** The `GITHUB_TOKEN` given to each run can, by default, write to the
+  repository. A workflow that only reads should say `permissions: contents: read`.
+- **Pin third-party actions to a commit SHA**, not a tag. A tag can be moved to malicious code by
+  whoever controls the action's repository. In March 2025 a popular action (`tj-actions/changed-files`)
+  was compromised exactly this way and leaked secrets from thousands of CI logs.
+- **Dependabot** opens pull requests when dependencies or actions have updates, so pins don't rot
+  into known vulnerabilities.
+- **Hygiene:** a time limit per job (a hung test shouldn't burn six hours), and **concurrency**
+  groups so a new push cancels the outdated run of the same branch.
+- **Test what you ship.** CI so far tests the code; Stage 9 also builds the **image** and starts
+  it, and runs a crash test against the real server: write over TCP, `kill -9` the server, start
+  it again, and check that every acknowledged write is there. On Linux, as planned in section 1.
+
+## Decisions made
+
+Decided 22 Dec 2026, recorded in full in ADR-0012.
+
+| #   | Question      | Decision                                                                                                          |
+| --- | ------------- | ----------------------------------------------------------------------------------------------------------------- |
+| 1   | Docker        | One multi-stage image; `compose.yaml` runs two services from it (server, dashboard), named volume, loopback ports |
+| 2   | Limits        | 1,000 connections (refused with an error), 5-minute idle timeout, TCP keep-alive; all configurable                |
+| 3   | Configuration | Every option as a flag and a `KVDB_*` variable: flag, then variable, then default; mistakes stop start-up         |
+| 4   | CI            | Build the image in CI and check it end to end (`scripts/docker-smoke.sh`)                                         |
+
+Two other CI options were offered and not chosen: a `kill -9` crash test through the TCP server, and
+pipeline security (a read-only token, SHA-pinned actions, Dependabot). They remain good follow-ups.
+
+## Code walkthrough
+
+| Part      | File                                | Purpose                                                        |
+| --------- | ----------------------------------- | -------------------------------------------------------------- |
+| Config    | `config/src/config.ts`              | Declare options once; read flag → variable → default; validate |
+| Server    | `server/src/server.ts`              | Connection cap, keep-alive, the new options                    |
+| Server    | `server/src/connection.ts`          | Idle timeout that ignores running commands                     |
+| Server    | `server/src/metrics.ts`             | `rejected` and `idleClosed` counters                           |
+| Server    | `server/src/main.ts`                | `kvdb-server` options via `@kvdb/config`, `--help`, `--sync`   |
+| Client    | `client/src/client.ts`              | Keeps the server's reason when it closes the connection        |
+| Dashboard | `dashboard-api/src/main.ts`         | Options via `@kvdb/config`; origins for a wildcard address     |
+| Docker    | `Dockerfile`, `.dockerignore`       | The image                                                      |
+| Docker    | `compose.yaml`                      | Two services, volume, health checks, loopback ports            |
+| CI        | `scripts/docker-smoke.sh`, `ci.yml` | Build the image and check it end to end                        |
+
+### Part 1: configuration (`packages/config`)
+
+```json
+{
+  "name": "@kvdb/config",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "@kvdb/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}
+```
+
+A library with no dependencies at all: it uses Node's own `parseArgs` (Stage 6 used it too).
+
+### File 1: `config/src/config.ts`
+
+```ts
+import { parseArgs } from "node:util";
+
+/**
+ * One option of a program: its flag is `--<name>`, its environment variable `env`.
+ * Where a value comes from, in order: the flag, then the environment variable, then the default
+ * (journal concept 6). A value that is set but invalid is an error, never silently replaced.
+ */
+export type OptionSpec =
+  | { type: "string"; env: string; default: string; help: string }
+  | { type: "integer"; env: string; default: number; min: number; max: number; help: string }
+  | { type: "choice"; env: string; default: string; choices: readonly string[]; help: string }
+  /** Repeatable flag (`--x a --x b`); in the environment, comma-separated (`X=a,b`). */
+  | { type: "list"; env: string; default: readonly string[]; help: string };
+
+export type Spec = Record<string, OptionSpec>;
+
+/** The values a spec produces: numbers for integers, lists for lists, strings otherwise. */
+export type Config<S extends Spec> = {
+  [K in keyof S]: S[K] extends { type: "integer" }
+    ? number
+    : S[K] extends { type: "list" }
+      ? string[]
+      : string;
+};
+
+/** A configuration mistake: the message names the flag or variable and what was wrong. */
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+export interface Sources {
+  /** Command-line arguments, without `node` and the script. Default `process.argv.slice(2)`. */
+  argv?: readonly string[];
+  /** Default `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
+}
+
+/** Reads every option of `spec` from flags, environment and defaults. Throws ConfigError. */
+export function loadConfig<S extends Spec>(spec: S, sources: Sources = {}): Config<S> {
+  const argv = sources.argv ?? process.argv.slice(2);
+  const env = sources.env ?? process.env;
+
+  let flags: Record<string, string | string[] | undefined>;
+  try {
+    const options: Record<string, { type: "string"; multiple?: boolean }> = {};
+    for (const [name, option] of Object.entries(spec)) {
+      options[name] =
+        option.type === "list" ? { type: "string", multiple: true } : { type: "string" };
+    }
+    flags = parseArgs({ args: [...argv], options, strict: true, allowPositionals: false })
+      .values as Record<string, string | string[] | undefined>;
+  } catch (err) {
+    // parseArgs explains unknown flags, missing values and stray words well; keep its words.
+    throw new ConfigError(err instanceof Error ? err.message : String(err));
+  }
+
+  const out: Record<string, number | string | string[]> = {};
+  for (const [name, option] of Object.entries(spec)) {
+    const flag = flags[name];
+    // An empty variable (KVDB_PORT=) counts as unset, as it does in most tools.
+    const fromEnv = env[option.env] === "" ? undefined : env[option.env];
+
+    if (option.type === "list") {
+      if (Array.isArray(flag)) out[name] = flag;
+      else if (fromEnv !== undefined) out[name] = splitList(fromEnv);
+      else out[name] = [...option.default];
+      continue;
+    }
+
+    let raw: string;
+    let source: string;
+    if (typeof flag === "string") {
+      raw = flag;
+      source = `--${name}`;
+    } else if (fromEnv !== undefined) {
+      raw = fromEnv;
+      source = option.env;
+    } else {
+      out[name] = option.default;
+      continue;
+    }
+    out[name] = parseValue(option, raw, source);
+  }
+  return out as Config<S>;
+}
+
+function parseValue(option: OptionSpec, raw: string, source: string): number | string {
+  switch (option.type) {
+    case "string":
+      return raw;
+    case "choice":
+      if (!option.choices.includes(raw)) {
+        throw new ConfigError(
+          `${source} must be one of ${option.choices.join(", ")}, got "${raw}"`,
+        );
+      }
+      return raw;
+    case "integer": {
+      // Number("") is 0 and Number("1e3") is 1000: accept plain digits only.
+      const n = /^-?\d+$/.test(raw) ? Number(raw) : Number.NaN;
+      if (!Number.isSafeInteger(n) || n < option.min || n > option.max) {
+        throw new ConfigError(
+          `${source} must be a whole number from ${option.min} to ${option.max}, got "${raw}"`,
+        );
+      }
+      return n;
+    }
+    case "list":
+      return raw; // handled by the caller
+  }
+}
+
+function splitList(text: string): string[] {
+  return text
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item !== "");
+}
+
+/** `--help` text: one block per option, with its variable and default. */
+export function formatHelp(usage: string, spec: Spec): string {
+  const lines = [usage, "", "Options (flag, then environment variable, then default):"];
+  for (const [name, option] of Object.entries(spec)) {
+    const fallback =
+      option.type === "list"
+        ? option.default.length === 0
+          ? "none"
+          : option.default.join(",")
+        : String(option.default);
+    const choices = option.type === "choice" ? ` (${option.choices.join(" | ")})` : "";
+    lines.push(`  --${name} <value>${choices}`);
+    lines.push(`      ${option.help}`);
+    lines.push(`      env ${option.env}, default ${fallback}`);
+  }
+  return lines.join("\n");
+}
+```
+
+- **Declare once, use everywhere.** A program describes each option one time: type, environment
+  variable, default, help text. Parsing, precedence, validation and `--help` all come from that
+  single description, so they can't disagree. Before, the server checked its port by hand with
+  slightly different words from the dashboard's check.
+- **The types in `Config<S>`.** The spec is written `{ ... } satisfies Spec`, which keeps its exact
+  literal types. `Config<typeof spec>` then maps each entry to its value type: `values.port` is a
+  `number`, `values["allow-origin"]` a `string[]`. A typo such as `values.prot` doesn't compile.
+- **Precedence: flag, then variable, then default** (concept 6). The most specific, deliberate
+  choice wins: you typed the flag just now, the variable was set for the whole container, the
+  default was chosen for everyone.
+- **An empty variable is unset.** `KVDB_PORT=` usually means "I cleared it", not "port empty".
+  Most tools behave this way, and the alternative is a confusing error.
+- **Strict numbers.** `Number("")` is 0, `Number("1e3")` is 1000, `Number(" 7 ")` is 7.
+  `parseInt("80abc")` is 80. A port setting is too important for guesses, so only plain digits
+  pass, then the range is checked.
+- **Every error names its source**: `--port must be…` or `KVDB_PORT must be…`. With three places
+  a value can come from, "invalid port" alone would send you looking in the wrong one.
+- **Lists**: a repeated flag (`--allow-origin a --allow-origin b`) or a comma-separated variable,
+  trimmed. A flag list **replaces** the variable's list rather than adding to it, consistent
+  with "the flag wins".
+- `parseArgs`'s own errors (unknown flag, missing value, stray word) are wrapped as
+  `ConfigError`, so the program handles one error type.
+- **`--help` is handled before parsing** by each program: `strict` parsing would reject it as
+  unknown.
+
+```ts
+export {
+  ConfigError,
+  type Config,
+  type OptionSpec,
+  type Spec,
+  formatHelp,
+  loadConfig,
+} from "./config.js";
+```
+
+### Part 2: the server
+
+### File 2: `server/src/server.ts`
+
+```ts
+import { type AddressInfo, type Server, type Socket, createServer } from "node:net";
+import { type KV, type KVStats, MAX_VALUE_SIZE } from "@kvdb/engine";
+import { COMMAND_NAMES, type CommandContext } from "./commands.js";
+import { Connection, type ConnectionInfo, type ConnectionLimits } from "./connection.js";
+import { encode } from "@kvdb/protocol";
+import { ServerMetrics, type ServerMetricsSnapshot } from "./metrics.js";
+
+export const DEFAULT_HOST = "127.0.0.1";
+export const DEFAULT_PORT = 7379;
+/** ADR-0012. */
+export const DEFAULT_MAX_CONNECTIONS = 1000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+/** How long a silent peer goes before TCP starts probing whether it still exists. */
+const KEEPALIVE_DELAY_MS = 60 * 1000;
+
+export interface ServerOptions {
+  /** Default 127.0.0.1: only programs on this machine can connect. */
+  host?: string;
+  /** Default 7379. 0 picks a free port (tests). */
+  port?: number;
+  /** Default 1,000. */
+  maxPendingPerConnection?: number;
+  /**
+   * Connections open at once. One more is accepted, told `ERR max number of clients reached`,
+   * and closed. Default 1,000.
+   */
+  maxConnections?: number;
+  /**
+   * Close a connection that has sent nothing and has no command running for this long, in ms.
+   * 0 turns it off. Default 5 minutes.
+   */
+  idleTimeoutMs?: number;
+}
+
+/** What METRICS returns: the server's metrics and the engine's stats, in one JSON object. */
+export interface MetricsReport extends ServerMetricsSnapshot {
+  engine: KVStats;
+}
+
+/** A TCP server that gives clients access to one open database (ADR-0008). */
+export class KVServer {
+  readonly #db: KV;
+  readonly #limits: ConnectionLimits;
+  readonly #maxConnections: number;
+  readonly #server: Server;
+  readonly #connections = new Set<Connection>();
+  readonly #metrics = new ServerMetrics(COMMAND_NAMES);
+  readonly #context: CommandContext = { metrics: () => this.metrics() };
+  #nextId = 1;
+
+  private constructor(db: KV, limits: ConnectionLimits, maxConnections: number) {
+    this.#db = db;
+    this.#limits = limits;
+    this.#maxConnections = maxConnections;
+    // allowHalfOpen: when a client finishes sending, keep our side open until its replies are
+    // sent. Otherwise `printf "..." | nc` style clients would lose their last replies.
+    this.#server = createServer({ allowHalfOpen: true }, (socket) => this.#accept(socket));
+  }
+
+  /** Starts listening. The database stays owned by the caller: close it after `close()`. */
+  static async start(db: KV, options: ServerOptions = {}): Promise<KVServer> {
+    const server = new KVServer(
+      db,
+      {
+        maxBulkLength: MAX_VALUE_SIZE,
+        maxArrayLength: 1024,
+        maxPending: options.maxPendingPerConnection ?? 1000,
+        idleTimeoutMs: options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
+      },
+      options.maxConnections ?? DEFAULT_MAX_CONNECTIONS,
+    );
+    await server.#listen(options.port ?? DEFAULT_PORT, options.host ?? DEFAULT_HOST);
+    return server;
+  }
+
+  /** The port it listens on (useful with port 0). */
+  get port(): number {
+    return (this.#server.address() as AddressInfo).port;
+  }
+
+  connections(): ConnectionInfo[] {
+    return [...this.#connections].map((connection) => connection.info());
+  }
+
+  /** The live metrics (ADR-0010), also available to clients as the METRICS command. */
+  metrics(): MetricsReport {
+    return { ...this.#metrics.snapshot(this.#connections.size), engine: this.#db.stats() };
+  }
+
+  /**
+   * Graceful shutdown: stop accepting connections, let every client's received commands
+   * finish and get their replies, then close the connections.
+   */
+  async close(): Promise<void> {
+    const stopped = new Promise<void>((resolve) => this.#server.close(() => resolve()));
+    await Promise.all([...this.#connections].map((connection) => connection.shutdown()));
+    await stopped;
+  }
+
+  #listen(port: number, host: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.#server.once("error", reject); // e.g. EADDRINUSE: the port is taken
+      this.#server.listen(port, host, () => {
+        this.#server.off("error", reject);
+        resolve();
+      });
+    });
+  }
+
+  #accept(socket: Socket): void {
+    if (this.#connections.size >= this.#maxConnections) {
+      // Full. Accept, explain, close: the client gets a clear error instead of a hang (Redis
+      // does the same). Its file descriptor is released as soon as the reply is sent.
+      this.#metrics.connectionRejected();
+      socket.on("error", () => undefined);
+      socket.end(encode({ kind: "error", message: "ERR max number of clients reached" }));
+      return;
+    }
+    // Send small replies at once instead of waiting to batch them (Nagle's algorithm).
+    socket.setNoDelay(true);
+    // TCP keep-alive: if the peer vanishes (laptop closed, cable pulled) the OS finds out by
+    // probing, and the socket closes instead of staying open forever.
+    socket.setKeepAlive(true, KEEPALIVE_DELAY_MS);
+    this.#metrics.connectionAccepted();
+    const connection = new Connection(
+      this.#nextId++,
+      socket,
+      this.#db,
+      this.#limits,
+      this.#metrics,
+      this.#context,
+    );
+    this.#connections.add(connection);
+    void connection.closed.then(() => this.#connections.delete(connection));
+  }
+}
+```
+
+- **The cap is checked when a connection arrives.** If 1,000 are open, the new one is still
+  **accepted** by the OS, so it isn't left hanging in the queue. It gets one error reply and is
+  closed. `socket.end(data)` writes the reply then half-closes, and the client sees an error,
+  then end-of-stream. This is exactly what Redis does.
+- **Why not refuse at the OS level** (stop calling `accept`, or `server.maxConnections`)? Then
+  the client either waits in the kernel's queue until it times out, or is reset with no
+  explanation. A clear message makes the problem diagnosable from the client side.
+- **The refused socket gets its own `error` listener.** If the client resets it before our reply
+  is written, an unhandled `error` event would crash the whole server, as Stage 5 learned for
+  ordinary connections.
+- **`setKeepAlive(true, 60 s)`.** After 60 s of silence the OS sends empty probe packets. If the
+  peer is gone (laptop closed, network dropped), the probes go unanswered and the socket closes.
+  The idle timeout would close it too, after 5 minutes. Keep-alive also covers anyone who turns
+  the idle timeout off.
+- **The defaults are exported constants** (`DEFAULT_MAX_CONNECTIONS`, `DEFAULT_IDLE_TIMEOUT_MS`),
+  so `main.ts` shows the same numbers in `--help` as the server uses.
+
+### File 3: `server/src/connection.ts`
+
+```ts
+import type { Socket } from "node:net";
+import { performance } from "node:perf_hooks";
+import type { KV } from "@kvdb/engine";
+import { ProtocolError, RespDecoder, type RespValue, encode } from "@kvdb/protocol";
+import { type CommandContext, type CommandResult, execute } from "./commands.js";
+import type { ServerMetrics } from "./metrics.js";
+
+export interface ConnectionLimits {
+  maxBulkLength: number;
+  maxArrayLength: number;
+  /** Stop reading a client's commands while this many of them are waiting or running. */
+  maxPending: number;
+  /** Close the connection after this long with no traffic and no command running. 0: never. */
+  idleTimeoutMs: number;
+}
+
+/** A snapshot of one connection, for tests and (later) the dashboard. */
+export interface ConnectionInfo {
+  id: number;
+  remoteAddress: string;
+  /** Commands finished so far. */
+  commands: number;
+  /** Commands received and not finished yet. */
+  pending: number;
+  /** True while the server has stopped reading from this client (backpressure). */
+  paused: boolean;
+  /** Reply bytes written but not yet handed to the OS: what a slow reader costs us. */
+  bufferedBytes: number;
+}
+
+/** How long a closing connection may take before it's cut off. */
+const SHUTDOWN_TIMEOUT_MS = 5000;
+
+/**
+ * One client. Commands run one at a time in the order they arrived, so replies go out in
+ * that order too, and a command always sees the effects of the ones before it.
+ */
+export class Connection {
+  readonly id: number;
+  readonly #socket: Socket;
+  readonly #db: KV;
+  readonly #decoder: RespDecoder;
+  readonly #maxPending: number;
+  readonly #metrics: ServerMetrics;
+  readonly #context: CommandContext;
+  /** Resolves when the socket is fully closed. */
+  readonly closed: Promise<void>;
+  /** Each command waits for this promise: the previous command. */
+  #queue: Promise<void> = Promise.resolve();
+  #pending = 0;
+  #commands = 0;
+  /** No new commands are taken (protocol error, QUIT, or the server is shutting down). */
+  #stopped = false;
+  /** A reply asked to close the connection: commands still queued are skipped. */
+  #closing = false;
+  /** The client has finished sending (half-close). Its commands still get their replies. */
+  #inputEnded = false;
+
+  constructor(
+    id: number,
+    socket: Socket,
+    db: KV,
+    limits: ConnectionLimits,
+    metrics: ServerMetrics,
+    context: CommandContext,
+  ) {
+    this.id = id;
+    this.#socket = socket;
+    this.#db = db;
+    this.#metrics = metrics;
+    this.#context = context;
+    this.#decoder = new RespDecoder(limits);
+    this.#maxPending = limits.maxPending;
+    this.closed = new Promise((resolve) => socket.once("close", () => resolve()));
+
+    if (limits.idleTimeoutMs > 0) {
+      // Node restarts this timer on every byte read or written, so "timeout" means: nothing
+      // in either direction for idleTimeoutMs.
+      socket.setTimeout(limits.idleTimeoutMs);
+      socket.on("timeout", () => {
+        // A long command (COMPACT on a big database) is not idleness: its reply will be
+        // written when it finishes, and that write restarts the timer.
+        if (this.#pending > 0 || this.#stopped) return;
+        this.#metrics.connectionIdleClosed();
+        void this.shutdown();
+      });
+    }
+
+    socket.on("data", (chunk: Buffer) => {
+      this.#metrics.bytesReceived(chunk.length);
+      if (this.#stopped) return; // ignore anything sent after QUIT or a protocol error
+      this.#decoder.push(chunk);
+      this.#readCommands();
+    });
+    socket.on("end", () => {
+      this.#inputEnded = true;
+      this.#readCommands();
+      this.#maybeEnd();
+    });
+    socket.on("drain", () => this.#updateFlow());
+    // Without an "error" listener, one client's ECONNRESET would crash the whole server.
+    // Node destroys the socket after the error; "close" follows.
+    socket.on("error", () => undefined);
+  }
+
+  info(): ConnectionInfo {
+    return {
+      id: this.id,
+      remoteAddress: `${this.#socket.remoteAddress}:${this.#socket.remotePort}`,
+      commands: this.#commands,
+      pending: this.#pending,
+      paused: this.#socket.isPaused(),
+      bufferedBytes: this.#socket.writableLength,
+    };
+  }
+
+  /** Graceful close: finish the commands already received, send their replies, then close. */
+  async shutdown(): Promise<void> {
+    this.#stopped = true;
+    this.#maybeEnd();
+    const timer = setTimeout(() => this.#socket.destroy(), SHUTDOWN_TIMEOUT_MS);
+    await this.closed;
+    clearTimeout(timer);
+  }
+
+  /** Takes complete commands from the decoder, as long as there is room in the queue. */
+  #readCommands(): void {
+    while (!this.#stopped && this.#pending < this.#maxPending) {
+      let request: Buffer[];
+      try {
+        const value = this.#decoder.next();
+        if (value === undefined) break; // need more bytes
+        request = toRequest(value);
+      } catch (err) {
+        if (!(err instanceof ProtocolError)) throw err;
+        this.#metrics.protocolError();
+        // We no longer know where the next command starts: reply (after the replies already
+        // owed), then close.
+        this.#stopped = true;
+        const reply: RespValue = { kind: "error", message: `ERR protocol error: ${err.message}` };
+        this.#enqueue(async () => ({ reply, close: true }));
+        break;
+      }
+      this.#enqueue(() => this.#run(request));
+    }
+    this.#updateFlow();
+  }
+
+  /** Runs one command and records it in the metrics: its time in the server, and the outcome. */
+  async #run(request: Buffer[]): Promise<CommandResult> {
+    const start = performance.now();
+    const result = await execute(this.#db, request, this.#context);
+    const name = request[0]?.toString("latin1").toUpperCase() ?? "";
+    this.#metrics.commandRan(
+      name,
+      (performance.now() - start) * 1000,
+      result.reply.kind === "error",
+    );
+    return result;
+  }
+
+  #enqueue(run: () => Promise<CommandResult>): void {
+    this.#pending++;
+    this.#queue = this.#queue
+      .then(async () => {
+        // Commands already received would keep producing replies even while the socket is
+        // paused. So don't start the next one while the client is behind on reading.
+        await this.#repliesFlushed();
+        if (this.#closing) return;
+        const { reply, close } = await run();
+        this.#commands++;
+        if (this.#socket.writable) {
+          const bytes = encode(reply);
+          this.#metrics.bytesSent(bytes.length);
+          this.#socket.write(bytes);
+        }
+        if (close) {
+          this.#closing = true;
+          this.#stopped = true;
+        }
+      })
+      .catch((err: unknown) => {
+        // execute() never throws, so this is a bug: drop the client rather than the server.
+        console.error("kvdb: connection failed", err);
+        this.#socket.destroy();
+      })
+      .finally(() => {
+        this.#pending--;
+        this.#readCommands(); // there is room in the queue again
+        this.#maybeEnd();
+      });
+  }
+
+  /** Resolves when the replies sent so far are flushed to the OS (or the socket is closed). */
+  #repliesFlushed(): Promise<void> {
+    const socket = this.#socket;
+    if (!socket.writableNeedDrain || socket.destroyed) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = (): void => {
+        socket.off("drain", done);
+        socket.off("close", done);
+        resolve();
+      };
+      socket.on("drain", done);
+      socket.on("close", done);
+    });
+  }
+
+  /** Pauses reading while the client is ahead of us; resumes when it isn't any more. */
+  #updateFlow(): void {
+    if (this.#socket.destroyed) return;
+    // writableNeedDrain: write() returned false and "drain" hasn't fired yet, so the client is
+    // not reading its replies fast enough.
+    const busy = this.#pending >= this.#maxPending || this.#socket.writableNeedDrain;
+    if (busy) this.#socket.pause();
+    else if (this.#socket.isPaused()) this.#socket.resume();
+  }
+
+  /** Ends our side of the connection once nothing is left to do. */
+  #maybeEnd(): void {
+    if (this.#pending > 0 || this.#socket.writableEnded) return;
+    if (this.#stopped || this.#inputEnded) this.#socket.end();
+  }
+}
+
+/** A request must be an array of bulk strings: the command name, then its arguments. */
+function toRequest(value: RespValue): Buffer[] {
+  if (value.kind !== "array" || value.items === null) {
+    throw new ProtocolError("a request must be an array of bulk strings");
+  }
+  return value.items.map((item) => {
+    if (item.kind !== "bulk" || item.value === null) {
+      throw new ProtocolError("a request must be an array of bulk strings");
+    }
+    return item.value;
+  });
+}
+```
+
+- **`socket.setTimeout(ms)`** is Node's built-in inactivity timer. Every byte read or written
+  restarts it, and it costs nothing per byte: Node refreshes a single timer rather than creating
+  one per chunk.
+- **"Idle" means no traffic and nothing running.** A COMPACT on a large database can run for
+  longer than the timeout with no bytes on the wire. When the timer fires during it, `#pending`
+  is above 0, so nothing happens. When the reply is written, that write restarts the timer.
+- **The close is `shutdown()`**, the graceful one from Stage 5. Nothing is pending (that's the
+  condition), so in practice it ends the connection at once. The client sees end-of-stream with
+  no message, as with Redis's `timeout`.
+
+### File 4: `server/src/metrics.ts`
+
+```ts
+import { Histogram, type HistogramSnapshot } from "./histogram.js";
+
+export interface CommandMetrics {
+  /** How many times it ran. */
+  calls: number;
+  /** How many of those got an error reply. */
+  errors: number;
+  /** Time spent running it in the server, µs (not network or queueing time). */
+  latency: HistogramSnapshot;
+}
+
+/** Everything METRICS returns, apart from the engine's stats. */
+export interface ServerMetricsSnapshot {
+  uptimeSeconds: number;
+  connections: {
+    /** Open right now (a gauge). */
+    open: number;
+    /** Accepted since start (a counter). */
+    accepted: number;
+    /** Refused since start because the server was full (a counter, ADR-0012). */
+    rejected: number;
+    /** Closed since start for being idle too long (a counter, ADR-0012). */
+    idleClosed: number;
+  };
+  /** Counters since start. */
+  bytes: { received: number; sent: number };
+  /** Connections closed for sending something that isn't valid RESP. */
+  protocolErrors: number;
+  /** Per command, for the commands that have run at least once. */
+  commands: Record<string, CommandMetrics>;
+}
+
+/**
+ * The server's live metrics (concept 7): counters, gauges and latency histograms. Everything is
+ * a total since start; whoever reads it computes rates from the difference between two reads.
+ */
+export class ServerMetrics {
+  readonly #startedAt = Date.now();
+  readonly #known: ReadonlySet<string>;
+  readonly #commands = new Map<string, { calls: number; errors: number; latency: Histogram }>();
+  #accepted = 0;
+  #rejected = 0;
+  #idleClosed = 0;
+  #received = 0;
+  #sent = 0;
+  #protocolErrors = 0;
+
+  /** `known`: the command names to track one by one. */
+  constructor(known: Iterable<string>) {
+    this.#known = new Set(known);
+  }
+
+  connectionAccepted(): void {
+    this.#accepted++;
+  }
+
+  connectionRejected(): void {
+    this.#rejected++;
+  }
+
+  connectionIdleClosed(): void {
+    this.#idleClosed++;
+  }
+
+  bytesReceived(n: number): void {
+    this.#received += n;
+  }
+
+  bytesSent(n: number): void {
+    this.#sent += n;
+  }
+
+  protocolError(): void {
+    this.#protocolErrors++;
+  }
+
+  /**
+   * Records one command. Names the server doesn't know are all counted as "UNKNOWN": a client
+   * sending millions of made-up names must not make this map grow without limit.
+   */
+  commandRan(name: string, micros: number, failed: boolean): void {
+    const key = this.#known.has(name) ? name : "UNKNOWN";
+    let entry = this.#commands.get(key);
+    if (entry === undefined) {
+      entry = { calls: 0, errors: 0, latency: new Histogram() };
+      this.#commands.set(key, entry);
+    }
+    entry.calls++;
+    if (failed) entry.errors++;
+    entry.latency.record(micros);
+  }
+
+  snapshot(openConnections: number): ServerMetricsSnapshot {
+    const commands: Record<string, CommandMetrics> = {};
+    for (const [name, entry] of [...this.#commands].sort(([a], [b]) => a.localeCompare(b))) {
+      commands[name] = {
+        calls: entry.calls,
+        errors: entry.errors,
+        latency: entry.latency.snapshot(),
+      };
+    }
+    return {
+      uptimeSeconds: Math.round((Date.now() - this.#startedAt) / 1000),
+      connections: {
+        open: openConnections,
+        accepted: this.#accepted,
+        rejected: this.#rejected,
+        idleClosed: this.#idleClosed,
+      },
+      bytes: { received: this.#received, sent: this.#sent },
+      protocolErrors: this.#protocolErrors,
+      commands,
+    };
+  }
+}
+```
+
+Two counters join `connections`. Both are totals since start, like everything else in `METRICS`
+(Stage 7), so the dashboard could chart them as rates later. A rising `rejected` means a client
+is leaking connections. A rising `idleClosed` means clients are abandoning them.
+
+### File 5: `server/src/main.ts`
+
+```ts
+#!/usr/bin/env node
+// Runs the server: node packages/server/dist/main.js [--dir ./data] [--port 7379] [--help]
+// Every option is also an environment variable (KVDB_PORT=7379): flags win (ADR-0012).
+import path from "node:path";
+import { ConfigError, type Spec, formatHelp, loadConfig } from "@kvdb/config";
+import { KV } from "@kvdb/engine";
+import {
+  DEFAULT_HOST,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_MAX_CONNECTIONS,
+  DEFAULT_PORT,
+  KVServer,
+} from "./server.js";
+
+const spec = {
+  dir: { type: "string", env: "KVDB_DIR", default: "./data", help: "Data directory." },
+  host: {
+    type: "string",
+    env: "KVDB_HOST",
+    default: DEFAULT_HOST,
+    help: "Address to listen on. 0.0.0.0 accepts connections from other machines.",
+  },
+  port: {
+    type: "integer",
+    env: "KVDB_PORT",
+    default: DEFAULT_PORT,
+    min: 0,
+    max: 65535,
+    help: "Port to listen on (0: any free port).",
+  },
+  sync: {
+    type: "choice",
+    env: "KVDB_SYNC",
+    default: "always",
+    choices: ["always", "none"],
+    help: "always: fsync before replying OK. none: faster, recent writes can be lost in a crash.",
+  },
+  "max-connections": {
+    type: "integer",
+    env: "KVDB_MAX_CONNECTIONS",
+    default: DEFAULT_MAX_CONNECTIONS,
+    min: 1,
+    max: 1_000_000,
+    help: "Connections open at once; more are refused with an error.",
+  },
+  "idle-timeout": {
+    type: "integer",
+    env: "KVDB_IDLE_TIMEOUT",
+    default: DEFAULT_IDLE_TIMEOUT_MS / 1000,
+    min: 0,
+    max: 7 * 24 * 3600,
+    help: "Seconds before a silent connection is closed (0: never).",
+  },
+} satisfies Spec;
+
+const argv = process.argv.slice(2);
+if (argv.includes("--help") || argv.includes("-h")) {
+  console.log(formatHelp("usage: kvdb-server [options]", spec));
+  process.exit(0);
+}
+let values;
+try {
+  values = loadConfig(spec, { argv });
+} catch (err) {
+  if (!(err instanceof ConfigError)) throw err;
+  console.error(`kvdb-server: ${err.message} (see --help)`);
+  process.exit(2);
+}
+
+const db = await KV.open(values.dir, { sync: values.sync === "none" ? "none" : "always" });
+if (db.recovery.truncatedBytes > 0) {
+  console.log(`recovered from a crash: cut ${db.recovery.truncatedBytes} bytes of torn tail`);
+}
+const server = await KVServer.start(db, {
+  host: values.host,
+  port: values.port,
+  maxConnections: values["max-connections"],
+  idleTimeoutMs: values["idle-timeout"] * 1000,
+});
+console.log(`kvdb listening on ${values.host}:${server.port}, data in ${path.resolve(values.dir)}`);
+
+let stopping = false;
+
+async function shutdown(signal: string): Promise<void> {
+  if (stopping) {
+    console.log("second signal: exiting now");
+    process.exit(1);
+  }
+  stopping = true;
+  console.log(`${signal}: finishing requests, then closing`);
+  await server.close(); // replies to everything already received
+  await db.close(); // queued writes reach the disk
+  console.log("closed");
+}
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    shutdown(signal).catch((err: unknown) => {
+      console.error("shutdown failed", err);
+      process.exit(1);
+    });
+  });
+}
+```
+
+- **New options:**
+  - **`--sync`:** the engine always had `sync: "none"`, but the server couldn't be started with
+    it. It's useful for benchmarks and throwaway data, and dangerous otherwise, as its help
+    text says.
+  - **`--max-connections`** and **`--idle-timeout`**, in seconds for people. The server takes
+    milliseconds, because tests need 100 ms.
+- **Exit code 2 for a configuration error**, the same convention as the CLI (Stage 6): 1 means
+  "it ran and failed", 2 means "you used it wrong".
+- `--help`:
+
+```
+usage: kvdb-server [options]
+
+Options (flag, then environment variable, then default):
+  --dir <value>
+      Data directory.
+      env KVDB_DIR, default ./data
+  --host <value>
+      Address to listen on. 0.0.0.0 accepts connections from other machines.
+      env KVDB_HOST, default 127.0.0.1
+  ...
+```
+
+### File 6: `client/src/client.ts`
+
+```ts
+import { type Socket, connect } from "node:net";
+import { ProtocolError, RespDecoder, type RespValue, encodeCommand } from "@kvdb/protocol";
+
+/** The server answered with an error reply. `code` is its first word, e.g. INVALID_KEY. */
+export class ServerError extends Error {
+  readonly code: string;
+  constructor(message: string) {
+    super(message);
+    this.name = "ServerError";
+    this.code = message.split(" ", 1)[0] ?? "ERR";
+  }
+}
+
+/** The connection failed or was closed: the command may or may not have been run. */
+export class ConnectionError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ConnectionError";
+  }
+}
+
+export interface ClientOptions {
+  /** Default 127.0.0.1. */
+  host?: string;
+  /** Default 7379. */
+  port?: number;
+}
+
+/** A command sent and waiting for its reply. */
+interface Waiting {
+  resolve(value: RespValue): void;
+  reject(error: Error): void;
+}
+
+type Key = string | Buffer;
+
+/**
+ * A client for the kvdb server. Commands may be sent without waiting for earlier ones
+ * (pipelining): replies come back in order, and each is matched to the oldest waiting command.
+ */
+export class KVClient {
+  readonly #socket: Socket;
+  readonly #decoder = new RespDecoder();
+  /** Commands sent, oldest first, waiting for their replies. */
+  readonly #waiting: Waiting[] = [];
+  readonly #closed: Promise<void>;
+  /** Set once the connection is unusable: every later command fails with it. */
+  #failure: ConnectionError | undefined;
+
+  private constructor(socket: Socket) {
+    this.#socket = socket;
+    this.#closed = new Promise((resolve) => socket.once("close", () => resolve()));
+    socket.on("data", (chunk: Buffer) => this.#onData(chunk));
+    socket.on("error", (err) => this.#fail(new ConnectionError(err.message, { cause: err })));
+    socket.on("close", () => this.#fail(new ConnectionError("connection closed")));
+  }
+
+  static connect(options: ClientOptions = {}): Promise<KVClient> {
+    return new Promise((resolve, reject) => {
+      const socket = connect({
+        host: options.host ?? "127.0.0.1",
+        port: options.port ?? 7379,
+        noDelay: true,
+      });
+      socket.once("error", reject); // e.g. ECONNREFUSED: no server on that port
+      socket.once("connect", () => {
+        socket.off("error", reject);
+        resolve(new KVClient(socket));
+      });
+    });
+  }
+
+  /**
+   * False once the connection has failed or closed: every command will then fail with
+   * ConnectionError, and the caller needs a new client.
+   */
+  get isOpen(): boolean {
+    return this.#failure === undefined;
+  }
+
+  /** Sends any command. Resolves with the reply; an error reply rejects with ServerError. */
+  command(...args: Key[]): Promise<RespValue> {
+    if (this.#failure) return Promise.reject(this.#failure);
+    return new Promise((resolve, reject) => {
+      this.#waiting.push({ resolve, reject });
+      this.#socket.write(encodeCommand(args));
+    });
+  }
+
+  async ping(): Promise<string> {
+    const reply = await this.command("PING");
+    return reply.kind === "simple" ? reply.value : unexpected(reply);
+  }
+
+  async get(key: Key): Promise<Buffer | undefined> {
+    const reply = await this.command("GET", key);
+    return reply.kind === "bulk" ? (reply.value ?? undefined) : unexpected(reply);
+  }
+
+  async set(key: Key, value: Key): Promise<void> {
+    const reply = await this.command("SET", key, value);
+    if (reply.kind !== "simple") unexpected(reply);
+  }
+
+  /** Deletes keys. Returns how many existed. */
+  async delete(...keys: Key[]): Promise<number> {
+    return integerReply(await this.command("DEL", ...keys));
+  }
+
+  /** Returns how many of the keys exist. */
+  async exists(...keys: Key[]): Promise<number> {
+    return integerReply(await this.command("EXISTS", ...keys));
+  }
+
+  /** The server's `db.stats()`. Untrusted JSON from the network: check it before relying on it. */
+  async stats(): Promise<unknown> {
+    return jsonReply(await this.command("STATS"));
+  }
+
+  /** The server's live metrics and engine stats (Stage 7). Untrusted JSON, like stats(). */
+  async metrics(): Promise<unknown> {
+    return jsonReply(await this.command("METRICS"));
+  }
+
+  /** Runs `db.compact()` on the server and returns its result. */
+  async compact(): Promise<unknown> {
+    return jsonReply(await this.command("COMPACT"));
+  }
+
+  /** Waits for the replies already owed, then closes the connection. */
+  async close(): Promise<void> {
+    this.#socket.end();
+    await this.#closed;
+  }
+
+  #onData(chunk: Buffer): void {
+    this.#decoder.push(chunk);
+    for (;;) {
+      let reply: RespValue | undefined;
+      try {
+        reply = this.#decoder.next();
+      } catch (err) {
+        if (!(err instanceof ProtocolError)) throw err;
+        this.#fail(new ConnectionError(`bad reply from server: ${err.message}`, { cause: err }));
+        this.#socket.destroy();
+        return;
+      }
+      if (reply === undefined) return;
+
+      const waiting = this.#waiting.shift();
+      if (waiting === undefined) {
+        // An error nobody asked for is the server explaining why it is closing the connection
+        // (e.g. "ERR max number of clients reached"): keep its words for every later command.
+        const reason =
+          reply.kind === "error"
+            ? `server closed the connection: ${reply.message}`
+            : "reply received for no command";
+        this.#fail(new ConnectionError(reason));
+        this.#socket.destroy();
+        return;
+      }
+      if (reply.kind === "error") waiting.reject(new ServerError(reply.message));
+      else waiting.resolve(reply);
+    }
+  }
+
+  /** Marks the connection unusable and rejects every command still waiting. */
+  #fail(error: ConnectionError): void {
+    this.#failure ??= error;
+    for (const waiting of this.#waiting.splice(0)) waiting.reject(this.#failure);
+  }
+}
+
+function integerReply(reply: RespValue): number {
+  return reply.kind === "integer" ? reply.value : unexpected(reply);
+}
+
+function jsonReply(reply: RespValue): unknown {
+  return reply.kind === "bulk" && reply.value !== null
+    ? JSON.parse(reply.value.toString("utf8"))
+    : unexpected(reply);
+}
+
+function unexpected(reply: RespValue): never {
+  throw new ProtocolError(`unexpected ${reply.kind} reply`);
+}
+```
+
+One change, in `#onData`. Until now, a reply with no command waiting for it meant the server was
+broken: "reply received for no command". Now there is one legitimate case: the server refusing a
+connection, or one day shutting it down, says why in an error first. The client keeps those words
+as its failure, so **every** later command reports
+`server closed the connection: ERR max number of clients reached`. Without it, the user would
+see a meaningless "connection closed".
+
+If the client had already sent a command when the refusal arrived, that command simply receives
+the error as its reply, which is also clear.
+
+### Part 3: the dashboard
+
+### File 7: `dashboard-api/src/main.ts`
+
+```ts
+#!/usr/bin/env node
+// Runs the dashboard: node apps/dashboard-api/dist/main.js [--port 7380] [--server-port 7379]
+// then open http://127.0.0.1:7380. Every option is also an environment variable (ADR-0012).
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { ConfigError, type Spec, formatHelp, loadConfig } from "@kvdb/config";
+import { buildApp } from "./app.js";
+
+const spec = {
+  host: {
+    type: "string",
+    env: "KVDB_DASHBOARD_HOST",
+    default: "127.0.0.1",
+    help: "Address to listen on. The dashboard has no login: keep it on loopback.",
+  },
+  port: {
+    type: "integer",
+    env: "KVDB_DASHBOARD_PORT",
+    default: 7380,
+    min: 1,
+    max: 65535,
+    help: "Port to listen on.",
+  },
+  "server-host": {
+    type: "string",
+    env: "KVDB_SERVER_HOST",
+    default: "127.0.0.1",
+    help: "The kvdb server to watch.",
+  },
+  "server-port": {
+    type: "integer",
+    env: "KVDB_SERVER_PORT",
+    default: 7379,
+    min: 1,
+    max: 65535,
+    help: "The kvdb server's port.",
+  },
+  web: {
+    type: "string",
+    env: "KVDB_DASHBOARD_WEB",
+    default: "",
+    help: "The built page (apps/dashboard-web/out). Default: found next to this package.",
+  },
+  "allow-origin": {
+    type: "list",
+    env: "KVDB_DASHBOARD_ALLOW_ORIGIN",
+    default: [],
+    help: "Extra origins allowed to use the API, e.g. http://localhost:3000 for `next dev`.",
+  },
+} satisfies Spec;
+
+const argv = process.argv.slice(2);
+if (argv.includes("--help") || argv.includes("-h")) {
+  console.log(formatHelp("usage: kvdb-dashboard [options]", spec));
+  process.exit(0);
+}
+let values;
+try {
+  values = loadConfig(spec, { argv });
+} catch (err) {
+  if (!(err instanceof ConfigError)) throw err;
+  console.error(`kvdb-dashboard: ${err.message} (see --help)`);
+  process.exit(2);
+}
+
+const { host, port } = values;
+const here = path.dirname(fileURLToPath(import.meta.url));
+const webRoot = values.web !== "" ? values.web : path.resolve(here, "../../dashboard-web/out");
+
+const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+// "All interfaces" (in a container, 0.0.0.0 is how the published port reaches us).
+const wildcard = host === "0.0.0.0" || host === "::";
+
+// The page's own origin: what the browser's address bar will show. For a loopback or wildcard
+// address that's this machine, by either of its names. Anything else (another published port,
+// a reverse proxy) is added with --allow-origin.
+const allowedOrigins = [
+  ...(loopback || wildcard
+    ? [`http://127.0.0.1:${port}`, `http://localhost:${port}`]
+    : [`http://${host}:${port}`]),
+  ...values["allow-origin"],
+];
+
+if (!loopback) {
+  console.warn(
+    `warning: listening on ${host}. The dashboard has no login: anyone who can reach this ` +
+      `address can run commands on the database. In a container, publish the port on the ` +
+      `host's 127.0.0.1 only.`,
+  );
+}
+
+const app = await buildApp({
+  serverHost: values["server-host"],
+  serverPort: values["server-port"],
+  allowedOrigins,
+  webRoot,
+});
+await app.listen({ host, port });
+console.log(`kvdb dashboard on http://${loopback ? host : "127.0.0.1"}:${port}`);
+console.log(`watching kvdb server at ${values["server-host"]}:${values["server-port"]}`);
+console.log(`allowed origins: ${allowedOrigins.join(", ")}`);
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    app.close().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    );
+  });
+}
+```
+
+- The same `@kvdb/config` treatment, with `KVDB_DASHBOARD_*` for its own address and
+  `KVDB_SERVER_*` for the database it watches.
+- **Wildcard addresses** (concept 3). In its container the dashboard listens on `0.0.0.0`.
+  Stage 8's rule would have allowed the origin `http://0.0.0.0:7380`, which no browser ever
+  uses. With a wildcard, the allowed origins are the machine's loopback names at that port.
+  That matches a port published on `127.0.0.1`, which is what `compose.yaml` does. If you
+  publish elsewhere, `KVDB_DASHBOARD_ALLOW_ORIGIN` adds it. The Host check (Stage 8) is derived
+  from the same list, so it follows.
+- It prints the allowed origins at start-up. When the page gets a 403, this line says why.
+- The warning for non-loopback addresses now says what to do in a container.
+
+### Part 4: Docker
+
+### File 8: `Dockerfile`
+
+```
+# syntax=docker/dockerfile:1
+# One image for the server, the CLI and the dashboard (ADR-0012). compose.yaml runs two
+# containers from it. Build: docker build -t kvdb .   Run: docker compose up
+ARG NODE_VERSION=24
+
+# ---- Build stage: everything needed to compile. None of it ships. -----------------------------
+FROM node:${NODE_VERSION}-bookworm-slim AS build
+ENV CI=true NEXT_TELEMETRY_DISABLED=1
+RUN npm install --global pnpm@10.34.6
+WORKDIR /app
+
+# 1. Download every dependency into pnpm's store. This layer depends on the lockfile only, so
+#    it is reused from the cache until a dependency changes, however often the code changes.
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+RUN pnpm fetch
+
+# 2. The source, then install from the store (no network) and build every package and the page.
+COPY . .
+RUN pnpm install --offline --frozen-lockfile && pnpm build
+
+# 3. Replace the dependencies with production ones, for the parts that run: the packages and the
+#    dashboard API. The web app's own dependencies (Next, React, Monaco: hundreds of MiB) are not
+#    needed at run time: its exported files are.
+RUN rm -rf node_modules packages/*/node_modules apps/*/node_modules \
+  && pnpm install --offline --frozen-lockfile --prod \
+    --filter "./packages/*" --filter @kvdb/dashboard-api
+
+# ---- Runtime stage: Node, the compiled code, production dependencies, the page. ---------------
+FROM node:${NODE_VERSION}-bookworm-slim
+ENV NODE_ENV=production \
+    KVDB_HOST=0.0.0.0 \
+    KVDB_DIR=/data
+WORKDIR /app
+COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages ./packages
+COPY --from=build /app/apps/dashboard-api ./apps/dashboard-api
+COPY --from=build /app/apps/dashboard-web/out ./apps/dashboard-web/out
+
+# The data lives in a volume, owned by the unprivileged "node" user the base image provides.
+RUN mkdir /data && chown node:node /data
+USER node
+VOLUME /data
+EXPOSE 7379 7380
+
+# Exec form: node itself receives SIGTERM from `docker stop` and shuts down cleanly. (Run with
+# --init, or `init: true` in compose, so a tiny init process is PID 1 and forwards signals.)
+CMD ["node", "packages/server/dist/main.js"]
+```
+
+Read it top to bottom as two images.
+
+**The build stage** has everything needed to compile:
+
+1. `pnpm fetch` reads **only the lockfile** and downloads every package into pnpm's store. This
+   layer's inputs are three small files, so Docker reuses it from cache until a dependency
+   changes. Editing a `.ts` file skips straight to step 2.
+2. `COPY . .` brings in the source (minus `.dockerignore`). `pnpm install --offline` links
+   packages from the store without touching the network, and `pnpm build` compiles everything
+   and exports the page.
+3. `node_modules` is thrown away and reinstalled with `--prod`, **filtered** to the packages and
+   the dashboard API. This is the stage's biggest saving. The web app needed Next, React,
+   Tailwind and Monaco to **build**, hundreds of MiB, but at run time only its `out/` folder is
+   used. The result is about 22 MiB of `node_modules`.
+
+**The runtime stage** starts again from a clean `node:24-bookworm-slim` and copies only the
+results. Compilers, dev dependencies, the pnpm store and the web app's source never reach it.
+
+- **`ENV KVDB_HOST=0.0.0.0 KVDB_DIR=/data`**: the image's defaults, through Part 1's variables.
+  Inside a container, `127.0.0.1` would make the server unreachable (concept 3).
+- **`USER node`**: the base image has an unprivileged user with uid 1000. `/data` is created and
+  given to it **before** switching, because afterwards it couldn't create the folder.
+- **`VOLUME /data`** marks where state lives. Even a plain `docker run` without `-v` puts it in an
+  anonymous volume rather than the container's throwaway layer.
+- **`CMD ["node", ...]`**, the exec form. In the shell form, `/bin/sh` is PID 1 and doesn't
+  forward SIGTERM, so `docker stop` would wait 10–30 s and then kill the database with SIGKILL.
+- **pnpm is installed with `npm install --global pnpm@10.34.6`**, the exact version from
+  `package.json`, rather than Corepack. Corepack has been removed from newer Node versions and
+  has failed builds over rotated signing keys. One pinned line is simpler.
+
+```
+# Only the source goes into the build: dependencies and build output are made inside it, and
+# local data or secrets must never end up in an image.
+.git
+**/node_modules
+**/dist
+**/.next
+**/out
+**/*.tsbuildinfo
+apps/dashboard-web/public/monaco
+apps/dashboard-web/next-env.d.ts
+**/test
+docs
+data
+**/*.seg
+**/*.log
+.env*
+.github
+```
+
+The build context is everything Docker sends to the builder. Without this file it would include
+`node_modules` (hundreds of MiB, and **Windows** binaries that would break a Linux build), `.git`,
+local databases, and possibly `.env` secrets baked into a layer forever. Tests and docs aren't
+needed to build.
+
+### File 9: `compose.yaml`
+
+```yaml
+# kvdb and its dashboard: docker compose up --build, then open http://127.0.0.1:7380
+# Data is kept in the "kvdb-data" volume: `docker compose down` keeps it, `down -v` deletes it.
+name: kvdb
+
+services:
+  kvdb:
+    build: .
+    image: kvdb:local
+    init: true # a tiny init as PID 1: forwards SIGTERM to node, reaps child processes
+    # Inside the container the server listens on 0.0.0.0 (set in the image). The port is published
+    # on the host's loopback only: other machines still can't connect (journal concept 3).
+    ports:
+      - "127.0.0.1:7379:7379"
+    volumes:
+      - kvdb-data:/data
+    healthcheck:
+      # Not "is the process running" but "does it answer": PING must get PONG.
+      test: ["CMD", "node", "packages/cli/dist/main.js", "PING"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 60s # replaying a large log on start-up is not a failure
+    stop_grace_period: 30s # time for SIGTERM's clean shutdown before SIGKILL
+    restart: unless-stopped
+
+  dashboard:
+    build: .
+    image: kvdb:local
+    init: true
+    command: ["node", "apps/dashboard-api/dist/main.js"]
+    environment:
+      KVDB_DASHBOARD_HOST: 0.0.0.0
+      KVDB_SERVER_HOST: kvdb # the service name: Compose's internal DNS resolves it
+      # The page is opened as 127.0.0.1:7380 or localhost:7380, which are allowed by default.
+      # If you publish it on another port or name, add that origin here, e.g.:
+      # KVDB_DASHBOARD_ALLOW_ORIGIN: http://localhost:8080
+    ports:
+      - "127.0.0.1:7380:7380"
+    depends_on:
+      kvdb:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:7380/api/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  kvdb-data:
+```
+
+- **Both services list `build: .` and `image: kvdb:local`.** One image, built once. The second
+  build is entirely cached. Without `build` on the dashboard, Compose would try to **pull**
+  `kvdb:local` from a registry.
+- **`ports: "127.0.0.1:7379:7379"`**: published on the host's loopback only (concept 3). Plain
+  `"7379:7379"` would publish on every interface of the host, and on Linux Docker's own firewall
+  rules take precedence over `ufw`. That is a classic way databases end up on the internet.
+- **The health check runs the real client**: `kvdb-cli PING`, exit code 0 only on `PONG`. The
+  CLI connects to `127.0.0.1:7379` **inside** the container, where the server listens on all of
+  the container's interfaces.
+- **`start_period: 60s`**: failures during the first minute don't count. Opening a large log
+  replays it (Stage 3; 0.4 s for 200,000 records, more for gigabytes).
+- **`stop_grace_period: 30s`**: the time between SIGTERM and SIGKILL. A clean shutdown finishes
+  the commands already received and flushes the engine; 10 s (the default) is tight for a big
+  group-commit batch on a slow disk.
+- **`depends_on: condition: service_healthy`**: the dashboard starts after the database answers
+  `PING`.
+- **The dashboard's health check uses Node's built-in `fetch`**: the slim image has no `curl`,
+  and installing it for a health check would add a package to keep patched.
+- **`restart: unless-stopped`**: restart after a crash or a reboot of Docker, but not if you
+  stopped it on purpose.
+- **`init: true`**: Docker's tiny init (`tini`) is PID 1. It forwards signals to Node and reaps
+  zombie processes. Node as PID 1 would still get SIGTERM, because our code handles it, but it
+  doesn't reap children.
+
+### File 10: `scripts/docker-smoke.sh` and the CI job
+
+```sh
+#!/usr/bin/env bash
+# Builds the image and checks what we ship (ADR-0012): run by CI on Linux, or by hand with
+# `bash scripts/docker-smoke.sh` where Docker is installed. Leaves nothing behind.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+export COMPOSE_PROJECT_NAME=kvdb-smoke
+step() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAILED: $*" >&2; exit 1; }
+cli() { docker compose exec -T kvdb node packages/cli/dist/main.js "$@"; }
+
+cleanup() {
+  status=$?
+  if [ "$status" -ne 0 ]; then docker compose logs --no-color || true; fi
+  docker compose down --volumes --timeout 5 || true
+  exit "$status"
+}
+trap cleanup EXIT
+
+step "build and start; --wait returns once both health checks pass"
+docker compose up --build --detach --wait --wait-timeout 180
+
+step "the server answers, through the CLI inside its container"
+[ "$(cli PING)" = "PONG" ] || fail "PING"
+cli SET greeting "hello from docker" >/dev/null
+[ "$(cli --raw GET greeting)" = "hello from docker" ] || fail "GET after SET"
+
+step "the server runs as an unprivileged user"
+[ "$(docker compose exec -T kvdb id -u)" != "0" ] || fail "running as root"
+
+step "the dashboard serves the page, the editor and live data"
+curl -fsS http://127.0.0.1:7380/ | grep -q "<title>kvdb dashboard</title>" || fail "page"
+curl -fsS -o /dev/null http://127.0.0.1:7380/monaco/vs/loader.js || fail "monaco"
+curl -fsS http://127.0.0.1:7380/api/health | grep -q '"connected":true' || fail "health"
+reply=$(curl -fsS -H 'content-type: application/json' -H 'origin: http://127.0.0.1:7380' \
+  -d '{"line":"GET greeting"}' http://127.0.0.1:7380/api/command)
+echo "$reply" | grep -q 'hello from docker' || fail "console: $reply"
+
+step "the dashboard refuses another website"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
+  -H 'origin: https://evil.example' -d '{"line":"PING"}' http://127.0.0.1:7380/api/command)
+[ "$code" = "403" ] || fail "foreign origin got $code"
+
+step "docker stop is a clean shutdown (SIGTERM reaches node), not a kill after 30 s"
+start=$(date +%s)
+docker compose stop kvdb
+took=$(( $(date +%s) - start ))
+echo "stopped in ${took}s"
+[ "$took" -lt 10 ] || fail "stop took ${took}s: SIGTERM did not reach the server"
+docker compose logs --no-color kvdb | grep -q "SIGTERM: finishing requests" || fail "no clean shutdown"
+
+step "the data survives a restart, and recreating the containers (named volume)"
+docker compose start kvdb
+docker compose up --detach --wait --wait-timeout 120
+[ "$(cli --raw GET greeting)" = "hello from docker" ] || fail "lost after restart"
+docker compose down --timeout 30
+docker compose up --detach --wait --wait-timeout 120
+[ "$(cli --raw GET greeting)" = "hello from docker" ] || fail "lost after down and up"
+
+step "image size"
+docker image ls kvdb:local --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+
+printf '\nAll Docker checks passed.\n'
+```
+
+- **`set -euo pipefail`**: stop at the first failing command, an unset variable, or a failure
+  inside a pipe. Without it a shell script carries on after errors and reports success.
+- **`trap cleanup EXIT`**: whatever happens, the containers and the volume are removed. On
+  failure it first prints every container's log, so a red CI run explains itself.
+- **`up --wait`** waits for the health checks instead of sleeping a guessed number of seconds.
+- **The clean-shutdown check.** `docker compose stop` sends SIGTERM and waits up to 30 s. If
+  SIGTERM reached Node, the server finishes in about a second. If it didn't (shell-form `CMD`,
+  no handler), the stop takes the full 30 s and ends in SIGKILL. So the test measures the time
+  (under 10 s) **and** looks for the shutdown message in the log.
+- **Two persistence checks**: `stop`/`start` (same container), and `down` then `up` (new
+  containers, same named volume). The second is the one that proves the data isn't stored in the
+  container.
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both on purpose: file durability (fsync, rename) behaves differently.
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      # Every package compiles, and the dashboard exports as static files (Stage 8).
+      - run: pnpm build
+
+  docker:
+    # Builds the image we ship and checks it end to end (scripts/docker-smoke.sh, ADR-0012).
+    # Linux only: that's where the containers run.
+    name: docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/docker-smoke.sh
+```
+
+The `docker` job runs next to the two `check` jobs, on Linux only, because that is where the
+containers run. `timeout-minutes: 20` stops a hung build from running for GitHub's default six
+hours.
+
+### The tests
+
+The project now has **280 tests** in 25 files. 15 are new, and two existing ones changed:
+
+- **`config/test/config.test.ts`** (8 tests);
+- **`server/test/limits.test.ts`** (7 tests);
+- `server/test/metrics.test.ts` and `dashboard-api/test/live.test.ts` include the two new
+  counters.
+
+```ts
+import { describe, expect, it } from "vitest";
+import { ConfigError, type Spec, formatHelp, loadConfig } from "../src/index.js";
+
+const spec = {
+  host: { type: "string", env: "T_HOST", default: "127.0.0.1", help: "Address to listen on." },
+  port: { type: "integer", env: "T_PORT", default: 7379, min: 0, max: 65535, help: "Port." },
+  sync: {
+    type: "choice",
+    env: "T_SYNC",
+    default: "always",
+    choices: ["always", "none"],
+    help: "fsync.",
+  },
+  "allow-origin": { type: "list", env: "T_ORIGINS", default: [], help: "Extra origins." },
+} satisfies Spec;
+
+describe("loadConfig", () => {
+  it("uses the defaults when nothing is set", () => {
+    expect(loadConfig(spec, { argv: [], env: {} })).toEqual({
+      host: "127.0.0.1",
+      port: 7379,
+      sync: "always",
+      "allow-origin": [],
+    });
+  });
+
+  it("takes the flag over the environment, and the environment over the default", () => {
+    const env = { T_HOST: "0.0.0.0", T_PORT: "8000" };
+    const config = loadConfig(spec, { argv: ["--port", "9000"], env });
+    expect(config.port).toBe(9000); // flag beats env
+    expect(config.host).toBe("0.0.0.0"); // env beats default
+  });
+
+  it("treats an empty variable as unset", () => {
+    expect(loadConfig(spec, { argv: [], env: { T_PORT: "" } }).port).toBe(7379);
+  });
+
+  it("reads lists from repeated flags or a comma-separated variable", () => {
+    expect(
+      loadConfig(spec, { argv: [], env: { T_ORIGINS: "http://a:1, http://b:2," } })["allow-origin"],
+    ).toEqual(["http://a:1", "http://b:2"]);
+    const flags = ["--allow-origin", "http://c:3", "--allow-origin", "http://d:4"];
+    expect(
+      loadConfig(spec, { argv: flags, env: { T_ORIGINS: "http://a:1" } })["allow-origin"],
+    ).toEqual(["http://c:3", "http://d:4"]);
+  });
+
+  it("refuses invalid numbers, naming where they came from", () => {
+    for (const bad of ["", "abc", "1e3", "7.5", "70000", "-1", "0x10"]) {
+      expect(() => loadConfig(spec, { argv: ["--port", bad], env: {} })).toThrow(ConfigError);
+    }
+    expect(() => loadConfig(spec, { argv: [], env: { T_PORT: "abc" } })).toThrow(
+      'T_PORT must be a whole number from 0 to 65535, got "abc"',
+    );
+    expect(() => loadConfig(spec, { argv: ["--port", "abc"], env: {} })).toThrow(/^--port /);
+  });
+
+  it("refuses a value outside the choices", () => {
+    expect(() => loadConfig(spec, { argv: ["--sync", "sometimes"], env: {} })).toThrow(
+      '--sync must be one of always, none, got "sometimes"',
+    );
+  });
+
+  it("refuses unknown flags and stray words as ConfigError", () => {
+    expect(() => loadConfig(spec, { argv: ["--prot", "1"], env: {} })).toThrow(ConfigError);
+    expect(() => loadConfig(spec, { argv: ["extra"], env: {} })).toThrow(ConfigError);
+    expect(() => loadConfig(spec, { argv: ["--port"], env: {} })).toThrow(ConfigError);
+  });
+});
+
+describe("formatHelp", () => {
+  it("lists every option with its variable and default", () => {
+    const text = formatHelp("usage: test [options]", spec);
+    expect(text).toContain("--port <value>");
+    expect(text).toContain("env T_PORT, default 7379");
+    expect(text).toContain("--sync <value> (always | none)");
+    expect(text).toContain("env T_ORIGINS, default none");
+  });
+});
+```
+
+The "invalid numbers" test lists the inputs that lenient parsing gets wrong: `""`, `"1e3"`,
+`"7.5"`, `"0x10"`. Each one is a real bug in some program that used `Number()` or `parseInt()`.
+
+```ts
+import { ConnectionError, KVClient } from "@kvdb/client";
+import { KV } from "@kvdb/engine";
+import { encodeCommand } from "@kvdb/protocol";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { KVServer, type ServerOptions } from "../src/index.js";
+import { connectRaw, makeTempDir, removeDir, waitUntil } from "./helpers.js";
+
+/** The connection cap and idle timeouts (ADR-0012, journal Stage 9 concept 5). */
+describe("server limits", () => {
+  let dir: string | undefined;
+  let db: KV | undefined;
+  let server: KVServer | undefined;
+  const clients: KVClient[] = [];
+
+  async function start(options: ServerOptions) {
+    dir = await makeTempDir();
+    db = await KV.open(dir, { sync: "none" });
+    server = await KVServer.start(db, { port: 0, ...options });
+    return server;
+  }
+
+  async function client(): Promise<KVClient> {
+    const c = await KVClient.connect({ port: server!.port });
+    clients.push(c);
+    return c;
+  }
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await Promise.allSettled(clients.splice(0).map((c) => c.close()));
+    await server?.close();
+    await db?.close();
+    if (dir) await removeDir(dir);
+    server = db = dir = undefined;
+  });
+
+  describe("maxConnections", () => {
+    it("refuses one connection too many with an error, then closes it", async () => {
+      await start({ maxConnections: 2 });
+      const a = await client();
+      const b = await client();
+
+      const raw = await connectRaw(server!.port);
+      await raw.closed; // the server closes it straight away...
+      expect(raw.replies).toEqual([
+        { kind: "error", message: "ERR max number of clients reached" }, // ...after saying why
+      ]);
+
+      // The two that got in are unaffected.
+      expect(await a.ping()).toBe("PONG");
+      expect(await b.ping()).toBe("PONG");
+      const m = server!.metrics();
+      expect(m.connections).toMatchObject({ open: 2, accepted: 2, rejected: 1 });
+    });
+
+    it("lets the client library report the reason", async () => {
+      await start({ maxConnections: 1 });
+      await client();
+      const refused = await client();
+      await waitUntil(() => !refused.isOpen);
+      await expect(refused.ping()).rejects.toThrow(
+        new ConnectionError("server closed the connection: ERR max number of clients reached"),
+      );
+    });
+
+    it("makes room again when a connection closes", async () => {
+      await start({ maxConnections: 1 });
+      const first = await client();
+      await first.close();
+      await waitUntil(() => server!.metrics().connections.open === 0);
+      expect(await (await client()).ping()).toBe("PONG");
+    });
+  });
+
+  describe("idle timeout", () => {
+    it("closes a connection that sends nothing", async () => {
+      await start({ idleTimeoutMs: 100 });
+      const raw = await connectRaw(server!.port);
+      const started = Date.now();
+      await raw.closed;
+      expect(Date.now() - started).toBeGreaterThanOrEqual(90);
+      expect(raw.replies).toEqual([]); // closed silently, as Redis does
+      await waitUntil(() => server!.metrics().connections.open === 0);
+      expect(server!.metrics().connections).toMatchObject({ open: 0, idleClosed: 1 });
+    });
+
+    it("keeps a connection that keeps talking", async () => {
+      await start({ idleTimeoutMs: 150 });
+      const c = await client();
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 60)); // 360 ms in all
+        expect(await c.ping()).toBe("PONG");
+      }
+      expect(server!.metrics().connections.idleClosed).toBe(0);
+    });
+
+    it("doesn't count a long-running command as idle", async () => {
+      await start({ idleTimeoutMs: 100 });
+      // A GET that takes 300 ms, three idle periods, with nothing on the wire meanwhile.
+      const realGet = db!.get.bind(db!);
+      vi.spyOn(db!, "get").mockImplementation(async (key) => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return realGet(key);
+      });
+      const raw = await connectRaw(server!.port);
+      raw.socket.write(encodeCommand(["GET", "k"]));
+      await raw.waitForReplies(1);
+      expect(raw.replies[0]).toEqual({ kind: "bulk", value: null });
+      // Still a working connection: the next command is answered, not ignored.
+      raw.socket.write(encodeCommand(["PING"]));
+      await raw.waitForReplies(2);
+      expect(raw.replies[1]).toEqual({ kind: "simple", value: "PONG" });
+      // Once nothing more comes, the connection is idle and is closed.
+      await raw.closed;
+      expect(server!.metrics().connections.idleClosed).toBe(1);
+    });
+
+    it("can be turned off with 0", async () => {
+      await start({ idleTimeoutMs: 0 });
+      const raw = await connectRaw(server!.port);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(raw.socket.destroyed).toBe(false);
+      raw.socket.end();
+      await raw.closed;
+    });
+  });
+});
+```
+
+- **The idle tests use a 100–150 ms timeout.** The behaviour is the same at 5 minutes, and the
+  test runs in a fraction of a second.
+- **"doesn't count a long-running command as idle"** makes `db.get` take 300 ms (three timeout
+  periods) by wrapping the real method with `vi.spyOn`. During that time nothing crosses the
+  wire. It then checks three things:
+  1. the reply arrives;
+  2. the **next** command is answered too (the part a mutation showed was needed, below);
+  3. only afterwards is the connection closed as idle.
+- **The cap tests** use a raw socket to see the exact error reply, and the client library to
+  check the message a user would see.
+
+**Mutation checks.** Each mutation was applied alone, then the package's tests were run:
+
+| Mutation                                   | Caught by                                                         |
+| ------------------------------------------ | ----------------------------------------------------------------- |
+| Cap off by one (`>` instead of `>=`)       | "refuses one connection too many…"                                |
+| Refused connection closed without a reason | "refuses one connection too many…", "lets the client library…"    |
+| Rejections not counted                     | "refuses one connection too many…"                                |
+| Idle timer never set                       | "closes a connection that sends nothing"                          |
+| A running command counts as idle           | "doesn't count a long-running command as idle" (**strengthened**) |
+| Idle closes not counted                    | "closes a connection that sends nothing"                          |
+| Client loses the server's closing reason   | "lets the client library report the reason"                       |
+| Environment beats the flag                 | "takes the flag over the environment…"                            |
+| Empty variable counts as set               | "treats an empty variable as unset"                               |
+| Lenient number parsing (`Number()`)        | "refuses invalid numbers…"                                        |
+| Range not checked                          | "refuses invalid numbers…"                                        |
+| Choices not checked                        | "refuses a value outside the choices"                             |
+| List items not trimmed                     | "reads lists from repeated flags or a comma-separated variable"   |
+
+All 13 caught, after one fix. On the first run, "a running command counts as idle" survived.
+With the mutation, the idle timer fires during the slow GET and starts a graceful shutdown. A
+graceful shutdown still finishes and answers the GET, so the test, which only checked that
+reply, passed. What breaks is everything **after**: the connection has stopped taking commands.
+The test now sends a PING right after the slow reply and expects PONG.
+
+## Results
+
+- **`pnpm check`**: format, lint, typecheck and **280 / 280 tests**. `pnpm build` green.
+- **The Dockerfile's steps, run by hand on Windows** (Docker isn't installed on this machine):
+  1. `pnpm fetch`, an offline frozen install, then `pnpm build`;
+  2. the filtered production install: 81 packages, 22 MiB;
+  3. the server and dashboard started from the result, configured **only** through `KVDB_*`
+     variables: `PING`, `SET`/`GET`, the page, Monaco, `/api/health`, the console and the
+     health-check command all worked;
+  4. a foreign `Origin` got 403;
+  5. `--port abc` and `KVDB_SYNC=sometimes` stopped start-up with exit code 2 and the messages
+     shown above.
+- **The image itself** is built and checked by the `docker` CI job (File 10) on Linux.
+
+## What building it taught us
+
+**1. Inside a container, "localhost" moves.** The safe default from Stage 5, listening on
+`127.0.0.1`, makes a containerised server unreachable even from the host. The safety doesn't
+disappear; it moves one level out: listen on everything **inside** the container, publish on
+the host's loopback **outside**. The dashboard needed the same idea for its origin list. The
+address it listens on and the address the browser uses are now different things.
+
+**2. Graceful code can hide a bug from a test.** The idle-timeout mutation survived because the
+shutdown it triggered was polite enough to answer the command in flight. The test checked the
+thing that still worked. Asking "what would a user notice?" (their next command ignored) gave a
+test that fails.
+
+**3. The image is the product, so test the image.** 280 passing tests say nothing about a
+shell-form `CMD` that turns every `docker stop` into a kill, a data directory owned by root, or a
+missing volume. Each of those is invisible until a user loses data. They are checked by
+observable behaviour: stop time, log line, `id -u`, data after `down` and `up`.
+
+**4. One place for configuration.** Two programs with hand-written option parsing had already
+drifted (different wording, different checks). Declaring options as data made the flags, the
+environment variables, the validation, the error messages and `--help` agree by construction.
+
+## Questions and answers
+
+**Q9.1** _"Your database listens on 127.0.0.1 by default. Why does that stop working inside a
+Docker container, and how do you expose it without exposing it to everyone?"_
+
+_Answer:_ Because a container has its **own** network namespace, and with it its own loopback
+interface. `127.0.0.1` inside the container is the container itself. A server listening there
+accepts connections only from processes in that same container: not from the host, not from the
+dashboard's container, not through a published port, since Docker forwards published ports to
+the container's external interface.
+
+So the fix has two halves:
+
+- **Inside, listen on all interfaces**: `0.0.0.0`. Our image sets `KVDB_HOST=0.0.0.0`. Inside the
+  container, that only means its private interface on Docker's network.
+- **Outside, decide who can reach it, by publishing.**
+  - `-p 7379:7379` publishes on every interface of the host, so anyone on the network can
+    connect. On Linux, Docker's own firewall rules take effect before tools like `ufw`, so a
+    host firewall you thought was protecting the port may not be.
+  - We publish `127.0.0.1:7379:7379`: only programs on the host can connect. That is the same
+    guarantee as the original default, enforced one level further out.
+  - Containers in the same Compose project don't need publishing at all. The dashboard reaches
+    the database as `kvdb:7379` over the project's private network.
+
+The dashboard had the matching browser-side problem. It listens on `0.0.0.0`, but the browser
+calls it `127.0.0.1:7380` or `localhost:7380`, and those are what its Origin and Host checks
+must allow. Any other published address is added explicitly (`KVDB_DASHBOARD_ALLOW_ORIGIN`).
+
+The rule: **"where it listens" and "who can reach it" are separate decisions**. Make the second
+one explicitly, at the outermost layer.
+
+**Q9.2** _"Nothing is attacking your server. Why does it need a connection limit and idle
+timeouts?"_
+
+_Answer:_ Because the usual threat is not an attacker but a **bug or an accident**, and without
+limits a problem in one client becomes an outage for all of them.
+
+- **Connections cost scarce resources.** Each one holds a file descriptor (a process typically
+  gets 1,024 to 65,536), buffers, and work in our metrics. A client that opens a connection
+  per request and forgets to close it, which is a common pooling mistake, will eventually use
+  them all. Then `accept` fails for **every** client. Worse, the engine needs descriptors too:
+  opening the next segment file would fail, and a client bug would become a database write
+  failure.
+- **Connections get abandoned silently.** A laptop lid closes, a NAT router forgets a mapping, a
+  container is killed. TCP sends nothing when nobody talks, so the server's side stays open
+  forever. Over weeks these accumulate.
+
+What we built:
+
+- **A cap of 1,000 connections.** The next one is **accepted**, told
+  `ERR max number of clients reached`, and closed. This is what Redis does. The point is a
+  **clear** failure: the leaking client sees exactly why, instead of a timeout. The client library
+  keeps that message for every later command, and `METRICS` counts the rejections, so the
+  dashboard can show who is leaking.
+- **A 5-minute idle timeout**: no traffic and **no command running**. A long COMPACT isn't idle.
+  Clients that really want long-lived quiet connections send `PING` now and then, or the
+  operator raises or disables the timeout.
+- **TCP keep-alive** (probes after 60 s of silence) detects peers that have vanished, even with
+  the timeout off.
+
+Limits also make behaviour **predictable**. You can state the server's worst case (1,000
+connections, each with at most 1,000 queued commands, Stage 5) and size the machine for it.
+Without them, the worst case is "whatever the clients do".
+
+**Q9.3** _"What happens to in-flight writes when someone runs `docker stop` on your database
+container? And when the container is killed instead?"_
+
+_Answer:_ **`docker stop`** sends SIGTERM to the container's PID 1, waits for the grace period
+(we set 30 s), then sends SIGKILL.
+
+- Our PID 1 is Docker's tiny init (`init: true`). It forwards SIGTERM to Node, which receives it
+  directly because `CMD` is in exec form, not wrapped in a shell. The server's Stage 5 handler then:
+  1. stops accepting connections;
+  2. finishes every command already received and sends its reply;
+  3. closes the connections;
+  4. closes the engine, which waits for the pending group-commit batch to be written and
+     fsynced.
+- Nothing acknowledged is lost, and nothing received is dropped. The CI smoke test checks that
+  this really happens: the stop must take under 10 s (a missed SIGTERM would take the full 30 s
+  and end in SIGKILL), and the log must show the shutdown message.
+
+**Killed** (`docker kill`, the grace period running out, the OOM killer) means SIGKILL: the process
+stops between two instructions, with no clean-up.
+
+- **Acknowledged writes survive.** With `sync: always`, a client only hears OK after the record
+  is written **and fsynced** (Stage 2; with group commit, Stage 7, the whole batch is fsynced
+  before anyone in it is answered).
+- **Unacknowledged writes may or may not be there**: the client got no reply, so it can't know
+  (Stage 6's "maybe sent"). A record cut halfway is a **torn tail**. On the next start, recovery
+  (Stage 3) finds it by its length and CRC, cuts it off, and reports how many bytes it cut.
+- A subtlety: killing a **process** doesn't lose data the process already handed to the OS.
+  The kernel's page cache still writes it out. Even `sync: none` survives `docker kill`. What
+  fsync protects against is the **machine** stopping: power loss, a kernel crash, or Docker
+  Desktop's VM dying.
+- And the data has to be somewhere that outlives the container: the named volume. The smoke
+  test proves it with `down` and `up`, which create new containers.

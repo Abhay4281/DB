@@ -1,0 +1,54 @@
+# kvdb and its dashboard: docker compose up --build, then open http://127.0.0.1:7380
+# Data is kept in the "kvdb-data" volume: `docker compose down` keeps it, `down -v` deletes it.
+name: kvdb
+
+services:
+  kvdb:
+    build: .
+    image: kvdb:local
+    init: true # a tiny init as PID 1: forwards SIGTERM to node, reaps child processes
+    # Inside the container the server listens on 0.0.0.0 (set in the image). The port is published
+    # on the host's loopback only: other machines still can't connect (journal concept 3).
+    ports:
+      - "127.0.0.1:7379:7379"
+    volumes:
+      - kvdb-data:/data
+    healthcheck:
+      # Not "is the process running" but "does it answer": PING must get PONG.
+      test: ["CMD", "node", "packages/cli/dist/main.js", "PING"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 60s # replaying a large log on start-up is not a failure
+    stop_grace_period: 30s # time for SIGTERM's clean shutdown before SIGKILL
+    restart: unless-stopped
+
+  dashboard:
+    build: .
+    image: kvdb:local
+    init: true
+    command: ["node", "apps/dashboard-api/dist/main.js"]
+    environment:
+      KVDB_DASHBOARD_HOST: 0.0.0.0
+      KVDB_SERVER_HOST: kvdb # the service name: Compose's internal DNS resolves it
+      # The page is opened as 127.0.0.1:7380 or localhost:7380, which are allowed by default.
+      # If you publish it on another port or name, add that origin here, e.g.:
+      # KVDB_DASHBOARD_ALLOW_ORIGIN: http://localhost:8080
+    ports:
+      - "127.0.0.1:7380:7380"
+    depends_on:
+      kvdb:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:7380/api/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  kvdb-data:

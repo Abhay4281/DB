@@ -56,6 +56,9 @@ importers:
       '@kvdb/client':
         specifier: workspace:*
         version: link:../../packages/client
+      '@kvdb/config':
+        specifier: workspace:*
+        version: link:../../packages/config
       '@kvdb/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -147,12 +150,17 @@ importers:
         specifier: workspace:*
         version: link:../protocol
 
+  packages/config: {}
+
   packages/engine: {}
 
   packages/protocol: {}
 
   packages/server:
     dependencies:
+      '@kvdb/config':
+        specifier: workspace:*
+        version: link:../config
       '@kvdb/engine':
         specifier: workspace:*
         version: link:../engine

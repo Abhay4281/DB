@@ -56,7 +56,7 @@ describe("METRICS", () => {
     await waitUntil(() => server.metrics().connections.open === 1);
 
     const m = await metrics();
-    expect(m.connections).toEqual({ open: 1, accepted: 2 });
+    expect(m.connections).toEqual({ open: 1, accepted: 2, rejected: 0, idleClosed: 0 });
     expect(m.protocolErrors).toBe(1);
     expect(m.bytes.received).toBeGreaterThan(0);
     expect(m.bytes.sent).toBeGreaterThan(0);

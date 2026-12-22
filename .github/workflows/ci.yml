@@ -28,3 +28,13 @@ jobs:
       - run: pnpm test
       # Every package compiles, and the dashboard exports as static files (Stage 8).
       - run: pnpm build
+
+  docker:
+    # Builds the image we ship and checks it end to end (scripts/docker-smoke.sh, ADR-0012).
+    # Linux only: that's where the containers run.
+    name: docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/docker-smoke.sh

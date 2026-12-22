@@ -149,7 +149,13 @@ export class KVClient {
 
       const waiting = this.#waiting.shift();
       if (waiting === undefined) {
-        this.#fail(new ConnectionError("reply received for no command"));
+        // An error nobody asked for is the server explaining why it is closing the connection
+        // (e.g. "ERR max number of clients reached"): keep its words for every later command.
+        const reason =
+          reply.kind === "error"
+            ? `server closed the connection: ${reply.message}`
+            : "reply received for no command";
+        this.#fail(new ConnectionError(reason));
         this.#socket.destroy();
         return;
       }

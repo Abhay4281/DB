@@ -10,6 +10,8 @@ export interface ConnectionLimits {
   maxArrayLength: number;
   /** Stop reading a client's commands while this many of them are waiting or running. */
   maxPending: number;
+  /** Close the connection after this long with no traffic and no command running. 0: never. */
+  idleTimeoutMs: number;
 }
 
 /** A snapshot of one connection, for tests and (later) the dashboard. */
@@ -70,6 +72,19 @@ export class Connection {
     this.#decoder = new RespDecoder(limits);
     this.#maxPending = limits.maxPending;
     this.closed = new Promise((resolve) => socket.once("close", () => resolve()));
+
+    if (limits.idleTimeoutMs > 0) {
+      // Node restarts this timer on every byte read or written, so "timeout" means: nothing
+      // in either direction for idleTimeoutMs.
+      socket.setTimeout(limits.idleTimeoutMs);
+      socket.on("timeout", () => {
+        // A long command (COMPACT on a big database) is not idleness: its reply will be
+        // written when it finishes, and that write restarts the timer.
+        if (this.#pending > 0 || this.#stopped) return;
+        this.#metrics.connectionIdleClosed();
+        void this.shutdown();
+      });
+    }
 
     socket.on("data", (chunk: Buffer) => {
       this.#metrics.bytesReceived(chunk.length);

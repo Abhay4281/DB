@@ -31,7 +31,7 @@ function report(options: {
   }
   return {
     uptimeSeconds: options.uptime,
-    connections: { open: 1, accepted: options.accepted ?? 1 },
+    connections: { open: 1, accepted: options.accepted ?? 1, rejected: 0, idleClosed: 0 },
     bytes: { received: options.bytes?.[0] ?? 0, sent: options.bytes?.[1] ?? 0 },
     protocolErrors: 0,
     commands,

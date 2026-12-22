@@ -17,6 +17,10 @@ export interface ServerMetricsSnapshot {
     open: number;
     /** Accepted since start (a counter). */
     accepted: number;
+    /** Refused since start because the server was full (a counter, ADR-0012). */
+    rejected: number;
+    /** Closed since start for being idle too long (a counter, ADR-0012). */
+    idleClosed: number;
   };
   /** Counters since start. */
   bytes: { received: number; sent: number };
@@ -35,6 +39,8 @@ export class ServerMetrics {
   readonly #known: ReadonlySet<string>;
   readonly #commands = new Map<string, { calls: number; errors: number; latency: Histogram }>();
   #accepted = 0;
+  #rejected = 0;
+  #idleClosed = 0;
   #received = 0;
   #sent = 0;
   #protocolErrors = 0;
@@ -46,6 +52,14 @@ export class ServerMetrics {
 
   connectionAccepted(): void {
     this.#accepted++;
+  }
+
+  connectionRejected(): void {
+    this.#rejected++;
+  }
+
+  connectionIdleClosed(): void {
+    this.#idleClosed++;
   }
 
   bytesReceived(n: number): void {
@@ -87,7 +101,12 @@ export class ServerMetrics {
     }
     return {
       uptimeSeconds: Math.round((Date.now() - this.#startedAt) / 1000),
-      connections: { open: openConnections, accepted: this.#accepted },
+      connections: {
+        open: openConnections,
+        accepted: this.#accepted,
+        rejected: this.#rejected,
+        idleClosed: this.#idleClosed,
+      },
       bytes: { received: this.#received, sent: this.#sent },
       protocolErrors: this.#protocolErrors,
       commands,

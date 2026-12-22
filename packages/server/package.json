@@ -21,6 +21,7 @@
     "start": "node dist/main.js"
   },
   "dependencies": {
+    "@kvdb/config": "workspace:*",
     "@kvdb/engine": "workspace:*",
     "@kvdb/protocol": "workspace:*"
   },

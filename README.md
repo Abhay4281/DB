@@ -3,8 +3,8 @@
 A persistent key-value database written from scratch in TypeScript, as a way to learn how storage
 engines work inside. No existing database or storage libraries are used in the engine.
 
-> Status: **Stage 8 complete**: storage engine, TCP server, client library, CLI, live metrics,
-> benchmarks and a web dashboard. Docker and CI hardening are next.
+> Status: **Stage 9 complete**: storage engine, TCP server, client library, CLI, live metrics,
+> benchmarks, a web dashboard, and a Docker image tested in CI. The extras (TTL first) are next.
 
 ## Components
 
@@ -16,6 +16,7 @@ engines work inside. No existing database or storage libraries are used in the e
 | Client library    | `packages/client`    | Done   |
 | CLI               | `packages/cli`       | Done   |
 | Benchmarks        | `packages/bench`     | Done   |
+| Configuration     | `packages/config`    | Done   |
 | Dashboard API     | `apps/dashboard-api` | Done   |
 | Dashboard web app | `apps/dashboard-web` | Done   |
 
@@ -51,6 +52,7 @@ Every significant decision is recorded as an ADR in [`docs/adr`](docs/adr).
 | [0009](docs/adr/0009-cli.md)                             | CLI: quoting, output formats, modes, reconnecting                |
 | [0010](docs/adr/0010-metrics-and-benchmarks.md)          | Benchmarks, group commit, chunked I/O, METRICS and histograms    |
 | [0011](docs/adr/0011-dashboard.md)                       | Dashboard: one process, live push, defended console              |
+| [0012](docs/adr/0012-docker-limits-config.md)            | Docker image, connection limits, flags and env vars, image in CI |
 
 ## Project journal
 
@@ -60,6 +62,16 @@ A stage-by-stage record of what was built, decisions, problems and interview-sty
 `pnpm journal:pdf` (needs Chrome or Edge installed).
 
 ## Try it
+
+With Docker, nothing else needed:
+
+```sh
+docker compose up --build    # database on 127.0.0.1:7379, dashboard on http://127.0.0.1:7380
+docker compose exec kvdb node packages/cli/dist/main.js SET greeting "hello"
+docker compose down          # data stays in the kvdb-data volume (down -v deletes it)
+```
+
+Or from a checkout, with Node 22+ and pnpm:
 
 ```sh
 pnpm install
@@ -79,6 +91,19 @@ listens on 127.0.0.1 only and has no login (ADR-0011). To work on the page with 
 node apps/dashboard-api/dist/main.js --allow-origin http://localhost:3000
 cd apps/dashboard-web && NEXT_PUBLIC_API_ORIGIN=http://127.0.0.1:7380 pnpm dev   # port 3000
 ```
+
+Every option is a flag and an environment variable; the flag wins. `--help` lists them all:
+
+| Server flag         | Variable               | Default     |
+| ------------------- | ---------------------- | ----------- |
+| `--dir`             | `KVDB_DIR`             | `./data`    |
+| `--host`            | `KVDB_HOST`            | `127.0.0.1` |
+| `--port`            | `KVDB_PORT`            | `7379`      |
+| `--sync`            | `KVDB_SYNC`            | `always`    |
+| `--max-connections` | `KVDB_MAX_CONNECTIONS` | `1000`      |
+| `--idle-timeout`    | `KVDB_IDLE_TIMEOUT`    | `300` (s)   |
+
+The dashboard's options are in [ADR-0012](docs/adr/0012-docker-limits-config.md).
 
 ## Performance
 
@@ -105,4 +130,4 @@ pnpm test:watch
 ```
 
 CI runs on Linux and Windows, because file durability (`fsync`, `rename`) behaves differently on
-each.
+each. A third job builds the Docker image and checks it end to end (`scripts/docker-smoke.sh`).

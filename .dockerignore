@@ -1,0 +1,17 @@
+# Only the source goes into the build: dependencies and build output are made inside it, and
+# local data or secrets must never end up in an image.
+.git
+**/node_modules
+**/dist
+**/.next
+**/out
+**/*.tsbuildinfo
+apps/dashboard-web/public/monaco
+apps/dashboard-web/next-env.d.ts
+**/test
+docs
+data
+**/*.seg
+**/*.log
+.env*
+.github

@@ -25,6 +25,7 @@
     "@fastify/websocket": "^11.3.8",
     "@kvdb/cli": "workspace:*",
     "@kvdb/client": "workspace:*",
+    "@kvdb/config": "workspace:*",
     "@kvdb/protocol": "workspace:*",
     "fastify": "^5.12.10"
   },
