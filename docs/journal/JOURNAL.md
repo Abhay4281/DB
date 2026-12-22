@@ -15,19 +15,19 @@ each stage together with their answers.
 - The journal is updated at the end of every stage. The PDF is generated from
   `docs/journal/JOURNAL.md` with `pnpm journal:pdf`.
 
-| Stage | Title                      | Status          |
-| ----- | -------------------------- | --------------- |
-| 0     | Planning, tooling and CI   | **Done**        |
-| 1     | Engine API (in-memory)     | **Done**        |
-| 2     | Append-only log            | **Done**        |
-| 3     | Crash recovery             | **Done**        |
-| 4     | Segments and compaction    | **Done**        |
-| 5     | TCP server and protocol    | **Done**        |
-| 6     | CLI                        | **Done**        |
-| 7     | Metrics and benchmarks     | **Done**        |
-| 8     | Dashboard                  | **Done**        |
-| 9     | Docker and CI hardening    | **In progress** |
-| E1–E6 | Extras (TTL → replication) | Not started     |
+| Stage | Title                      | Status      |
+| ----- | -------------------------- | ----------- |
+| 0     | Planning, tooling and CI   | **Done**    |
+| 1     | Engine API (in-memory)     | **Done**    |
+| 2     | Append-only log            | **Done**    |
+| 3     | Crash recovery             | **Done**    |
+| 4     | Segments and compaction    | **Done**    |
+| 5     | TCP server and protocol    | **Done**    |
+| 6     | CLI                        | **Done**    |
+| 7     | Metrics and benchmarks     | **Done**    |
+| 8     | Dashboard                  | **Done**    |
+| 9     | Docker and CI hardening    | **Done**    |
+| E1–E6 | Extras (TTL → replication) | Not started |
 
 <div class="page-break"></div>
 
@@ -15310,7 +15310,8 @@ Stage 7's group commit visible live.
 
 # 12. Stage 9 — Docker and CI hardening
 
-**Status:** In progress. Branch: `stage-9-docker-ci`.
+**Status:** Done (22 Dec 2026). 280 / 280 tests, `pnpm check` and `pnpm build` green, and the Docker
+image checked end to end in CI. Questions answered with model answers.
 
 ## Goal
 
@@ -17261,7 +17262,14 @@ The test now sends a PING right after the slow reply and expects PONG.
   4. a foreign `Origin` got 403;
   5. `--port abc` and `KVDB_SYNC=sometimes` stopped start-up with exit code 2 and the messages
      shown above.
-- **The image itself** is built and checked by the `docker` CI job (File 10) on Linux.
+- **The image itself**, in CI on Linux (run 51049828122, all three jobs green): it built, both
+  health checks passed, and every check in `scripts/docker-smoke.sh` passed. That covers the CLI
+  and the dashboard inside the containers, the non-root user, the 403, a `docker stop` under 10 s
+  with the clean-shutdown message, and the data surviving `stop`/`start` and `down`/`up`. It
+  passed on the first run.
+- **CI now also runs on `stage-*` branches.** It used to run only for `main` and pull requests, so
+  pushing this branch started nothing. Each stage is now checked, image included, before it
+  reaches `main`.
 
 ## What building it taught us
 
