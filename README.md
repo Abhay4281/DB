@@ -44,6 +44,7 @@ Every significant decision is recorded as an ADR in [`docs/adr`](docs/adr).
 | [0005](docs/adr/0005-append-only-log-format.md)          | Append-only log: record format, fsync policy, write queue        |
 | [0006](docs/adr/0006-crash-recovery.md)                  | Crash recovery: torn-tail truncation, verified reads, dir fsync  |
 | [0007](docs/adr/0007-segments-and-compaction.md)         | Segments and compaction: crash-safe swap, compare-and-swap index |
+| [0008](docs/adr/0008-tcp-server-and-protocol.md)         | TCP server: RESP subset, commands, packages, backpressure        |
 
 ## Project journal
 

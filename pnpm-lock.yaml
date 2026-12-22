@@ -42,7 +42,28 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12))
 
+  packages/client:
+    dependencies:
+      '@kvdb/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
   packages/engine: {}
+
+  packages/protocol: {}
+
+  packages/server:
+    dependencies:
+      '@kvdb/engine':
+        specifier: workspace:*
+        version: link:../engine
+      '@kvdb/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+    devDependencies:
+      '@kvdb/client':
+        specifier: workspace:*
+        version: link:../client
 
 packages:
 

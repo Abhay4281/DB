@@ -1,0 +1,30 @@
+{
+  "name": "@kvdb/server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "kvdb-server": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "@kvdb/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@kvdb/engine": "workspace:*",
+    "@kvdb/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@kvdb/client": "workspace:*"
+  }
+}

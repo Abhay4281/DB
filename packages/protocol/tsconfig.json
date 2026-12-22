@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // Resolve the other @kvdb packages to their TypeScript source, so typechecking
+    // doesn't need them built first (see their "exports").
+    "customConditions": ["@kvdb/source"]
+  },
+  "include": ["src", "test"]
+}

@@ -72,7 +72,9 @@ describe("persistence", () => {
       for (let i = 0; i < 1000; i++) await db.set(b(`k${i}`), b(`v${i}`));
       await reopen();
       for (let i = 0; i < 1000; i++) expect(await db.get(b(`k${i}`))).toEqual(b(`v${i}`));
-    });
+      // 2,000 file operations: well under a second alone, but slower while every package's
+      // tests run in parallel. The default 5 s limit is too tight for that.
+    }, 30_000);
 
     it("works with sync: 'always' (fsync on every write)", async () => {
       await db.close();

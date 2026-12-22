@@ -22,7 +22,7 @@ each stage together with their answers.
 | 2     | Append-only log            | **Done**    |
 | 3     | Crash recovery             | **Done**    |
 | 4     | Segments and compaction    | **Done**    |
-| 5     | TCP server and protocol    | Not started |
+| 5     | TCP server and protocol    | **Done**    |
 | 6     | CLI                        | Not started |
 | 7     | Metrics and benchmarks     | Not started |
 | 8     | Dashboard                  | Not started |
@@ -4552,3 +4552,2176 @@ compactions produce many files whose order can't be expressed by names alone.)
 **In an interview, add:** the pattern is "write new, fsync, atomically rename, fsync the
 directory, then delete old". It's how editors save files safely and how many databases install
 new data files.
+
+# 8. Stage 5 — TCP server and protocol
+
+**Status:** Done (22 Dec 2026). 143 / 143 tests, `pnpm check` green. Questions answered with model
+answers.
+
+## Goal
+
+Let other programs use the database over the network. A **server** owns the database and listens
+on a TCP port; **clients** connect, send commands (`SET`, `GET`, `DEL`, ...) and get replies. The
+engine stays unchanged and knows nothing about the network: the server is just one more caller of
+`KV`. The CLI (Stage 6) and the dashboard (Stage 8) will both be clients of this server.
+
+## Concepts
+
+### 1. TCP is a stream of bytes, not of messages
+
+TCP guarantees that bytes arrive **in order and without gaps**, but it does **not** keep message
+boundaries. If a client sends two commands with two `write()` calls, the server's `"data"` events
+can deliver them:
+
+- in one chunk (both commands together),
+- in three chunks (the second command split in half),
+- or one byte at a time.
+
+So the server can never assume "one `data` event = one command". It needs **framing**: a rule,
+part of the protocol, that says where each message ends. Two classic ways:
+
+| Framing           | How the end is found                    | Examples                    | Binary-safe?                      |
+| ----------------- | --------------------------------------- | --------------------------- | --------------------------------- |
+| **Delimiter**     | A special byte sequence, e.g. a newline | HTTP/1 headers, SMTP, JSONL | Only if the data can't contain it |
+| **Length prefix** | The message starts with its own length  | HTTP/2, Kafka, Postgres     | Yes                               |
+
+Our keys and values are **arbitrary bytes** (Stage 1 chose `Buffer` for exactly that), so they can
+contain newlines. Whatever protocol we pick, values must be sent with a **length prefix**.
+
+### 2. Parsing a stream: the incremental decoder
+
+The decoder keeps a **buffer of bytes received but not yet used**. On every `data` event it:
+
+1. appends the new chunk;
+2. tries to parse one complete message from the front;
+3. if it worked, removes those bytes and tries again (a chunk can hold many messages);
+4. if the message is **incomplete**, stops and waits for more data, without throwing.
+
+So the decoder has three possible answers: "here is a message", "need more bytes", and "these
+bytes are invalid" (a protocol error). Getting "need more bytes" right at **every** possible split
+point is the hard part, and it's what the tests must check: feed a valid stream in every possible
+pair of chunks, and one byte at a time.
+
+A performance trap: `Buffer.concat(old, chunk)` on every chunk copies everything received so far
+each time, which is O(n²) for a large value arriving in small chunks. Keep a list of chunks, or
+concatenate only when a message is known to be complete.
+
+### 3. Pipelining and reply order
+
+A client doesn't have to wait for a reply before sending the next command: it can send 100
+commands in one go and read 100 replies. This is **pipelining**, and it's how Redis reaches
+hundreds of thousands of operations per second: one network round trip for many commands.
+
+Most protocols (Redis, HTTP/1.1) have **no request ids**: replies are matched to requests by
+**order**. So the server must send replies **in the order the requests arrived**, even though the
+engine's operations are asynchronous and could finish in a different order (a `GET` can finish
+before an earlier `SET` that is waiting for `fsync`). The server needs a per-connection queue
+that sends each reply only after the previous ones.
+
+Order also matters for **meaning**: `SET k 1` followed by `GET k` on the same connection must
+return `1`. Calling the engine in arrival order is **not** enough for that: the engine queues
+writes, but `get()` doesn't wait for them, so a `GET` started while the `SET` is waiting for
+`fsync` reads the old value. The simplest correct answer: a connection runs its commands **one
+at a time**. ("What building it taught us" tells how this was found.)
+
+### 4. Backpressure
+
+Two ways a client can make the server use unlimited memory:
+
+- **Sending faster than the server can process.** Pipelined commands pile up in memory.
+- **Not reading replies.** `socket.write()` never blocks: if the client doesn't read, the reply
+  bytes pile up in the server's memory. `write()` returns `false` when its buffer is over the
+  limit (`highWaterMark`), and emits `"drain"` when it has emptied.
+
+**Backpressure** means passing "slow down" back to the sender: when too much work is pending or
+`write()` returned `false`, the server calls `socket.pause()` and stops reading. TCP's own flow
+control then makes the client's sends wait. When the backlog shrinks, `socket.resume()`.
+
+A third limit: **maximum message size**. Without one, a client can announce a 4 GB value and the
+server will try to buffer it. The limit comes from the engine: a value is at most 1 MiB, so a
+bigger request is a protocol error.
+
+### 5. Two kinds of errors
+
+| Kind                                                    | Example                                                  | What the server does                                     |
+| ------------------------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------- |
+| **Command error**: the request is well-formed but wrong | Unknown command, key too long, wrong number of arguments | Send an error reply; the connection stays usable         |
+| **Protocol error**: the bytes make no sense             | Garbage, a negative length, a frame too large            | Send an error if possible, then **close the connection** |
+
+After a protocol error the server no longer knows where the next message starts, so it can't
+safely continue: closing is the only correct answer.
+
+### 6. Shutting down gracefully
+
+On `SIGINT` (Ctrl+C) or `SIGTERM` (sent by Docker and process managers), the server should:
+
+1. stop accepting new connections (`server.close()`);
+2. let requests already received finish and send their replies;
+3. close the connections;
+4. `db.close()`, so queued writes reach the disk;
+5. exit. A second signal, or a timeout, forces the exit.
+
+### 7. Security, briefly
+
+A database with no password listening on every network interface is a classic incident (many
+Redis and MongoDB instances were wiped this way). The server will listen on **`127.0.0.1` by
+default**: only programs on the same machine can connect. Authentication and TLS are out of scope
+for now; making them a conscious "not yet" is part of the design.
+
+## Decisions made
+
+Decided 17 Dec 2026, recorded in full in ADR-0008.
+
+| #   | Question | Decision                                                                                                 |
+| --- | -------- | -------------------------------------------------------------------------------------------------------- |
+| 1   | Protocol | A subset of RESP2, the Redis protocol: binary-safe, and `redis-cli` can talk to our server               |
+| 2   | Commands | `PING`, `GET`, `SET`, `DEL`, `EXISTS`, `STATS`, `COMPACT`, `QUIT`                                        |
+| 3   | Packages | `packages/protocol` (pure encode/decode), `packages/server`, `packages/client`                           |
+| 4   | Limits   | 1 MiB per bulk string, 1,024 arguments; pause reading when replies back up or 1,000 requests are pending |
+
+**Defaults:** the server listens on `127.0.0.1:7379` (only local programs can connect; Redis uses
+6379, so the two don't collide). Replies go out in request order. Ctrl+C or `SIGTERM` finishes
+requests already received, then closes the database.
+
+**What a request looks like on the wire.** `SET k hello` is an array of 3 bulk strings:
+
+```
+*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhello\r\n
+```
+
+`*3` = "an array of 3 items"; each `$n` = "a bulk string of n bytes", followed by exactly n
+bytes and `\r\n`. Because the length comes first, the 5 bytes of `hello` could be anything,
+including `\r\n`.
+
+## Code walkthrough
+
+Three new packages. The setup files (package.json, tsconfig and vitest configs) and the tests were
+added by the mentor; the source files are typed by hand. Build order: `protocol` → `server` →
+`client`. The engine's source doesn't change; only its `package.json` gains one line.
+
+| File                       | Purpose                                                                    |
+| -------------------------- | -------------------------------------------------------------------------- |
+| `protocol/src/types.ts`    | `RespValue` (the five kinds of value) and `ProtocolError`                  |
+| `protocol/src/encode.ts`   | Values and commands → bytes                                                |
+| `protocol/src/decoder.ts`  | Bytes, cut anywhere → values (the incremental decoder)                     |
+| `protocol/src/index.ts`    | Public exports                                                             |
+| `server/src/commands.ts`   | One request → one reply: the command table, argument checks, error mapping |
+| `server/src/connection.ts` | One client: ordering, backpressure, QUIT, protocol errors, half-close      |
+| `server/src/server.ts`     | `KVServer`: listen, accept, list connections, graceful close               |
+| `server/src/main.ts`       | The runnable program: options, start, Ctrl+C                               |
+| `server/src/index.ts`      | Public exports                                                             |
+| `client/src/client.ts`     | `KVClient`: pipelined commands, typed helpers, failures                    |
+| `client/src/index.ts`      | Public exports                                                             |
+
+### Setup: packages that use each other's source
+
+**The problem.** `@kvdb/server` imports `@kvdb/engine`. A package's `exports` normally point at
+`dist/`, the compiled output. Then typechecking or testing the server would first need the engine
+**built**, and CI runs `typecheck` before anything is built.
+
+**The answer: a custom export condition.** Each package's `exports` gets one extra entry:
+
+```json
+{
+  "name": "@kvdb/server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "kvdb-server": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "@kvdb/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@kvdb/engine": "workspace:*",
+    "@kvdb/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@kvdb/client": "workspace:*"
+  }
+}
+```
+
+- `exports` is a list of **conditions**, checked in order. Node, at run time, doesn't know
+  `@kvdb/source`, so it skips it and uses `default` → `dist/`. Tools that are **told** about the
+  condition use `src/index.ts` instead.
+- `"@kvdb/engine": "workspace:*"`: pnpm links the package from this repository instead of
+  downloading it. `@kvdb/client` is only a **dev** dependency of the server: the tests use it.
+- `bin`: `kvdb-server` becomes a command when the package is installed.
+
+**TypeScript** is told about the condition in each new package's `tsconfig.json` (only there, not
+in `tsconfig.build.json`, so `pnpm build` still compiles against the engine's `dist/`):
+
+```json
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // Resolve the other @kvdb packages to their TypeScript source, so typechecking
+    // doesn't need them built first (see their "exports").
+    "customConditions": ["@kvdb/source"]
+  },
+  "include": ["src", "test"]
+}
+```
+
+**Vitest** is told in each `vitest.config.ts`. Tests run on the Node side, which Vite calls
+"ssr", so the setting is `ssr.resolve.conditions`; setting it replaces Vite's default list, so the
+defaults are listed again. (The first attempt used `resolve.conditions`, which only applies to
+browser code: the tests failed with "Failed to resolve entry for package".)
+
+```ts
+import { defineProject } from "vitest/config";
+
+export default defineProject({
+  // Tests run on the Node side ("ssr" in Vite terms). Resolve the other @kvdb packages to their
+  // TypeScript source, not to dist/, so they don't have to be built first. Setting conditions
+  // replaces Vite's defaults, so those are listed too.
+  ssr: { resolve: { conditions: ["@kvdb/source", "module", "node", "development|production"] } },
+  test: {
+    name: "server",
+    include: ["test/**/*.test.ts"],
+  },
+});
+```
+
+`packages/protocol` and `packages/client` have the same three files with their own names; the
+protocol package has no dependencies, the client depends on `@kvdb/protocol` only.
+
+### File 1: `protocol/src/types.ts`
+
+```ts
+/**
+ * The RESP2 values this project uses (ADR-0008). Requests are arrays of bulk strings; replies are
+ * any of the other kinds. Arrays never contain arrays in our subset.
+ */
+export type RespValue =
+  | { kind: "simple"; value: string }
+  | { kind: "error"; message: string }
+  | { kind: "integer"; value: number }
+  | { kind: "bulk"; value: Buffer | null }
+  | { kind: "array"; items: RespItem[] | null };
+
+/** What an array may hold: anything but another array. */
+export type RespItem = Exclude<RespValue, { kind: "array" }>;
+
+/** The bytes can't be RESP. The stream can't be trusted after this, so close the connection. */
+export class ProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProtocolError";
+  }
+}
+```
+
+- **`RespValue` is a discriminated union**, like Stage 3's `Step`: `kind` says which of the five
+  shapes it is, and after `if (value.kind === "bulk")` TypeScript knows `value.value` exists.
+- `bulk` with `value: null` is RESP's "null bulk string", our "key not found".
+- **`RespItem = Exclude<RespValue, { kind: "array" }>`**: everything except arrays. Using it as
+  the type of an array's items makes "no nested arrays" (our subset) a rule the compiler enforces.
+- **`ProtocolError`** extends plain `Error`, not `KVError`: it's not a database condition, and the
+  protocol package doesn't depend on the engine.
+
+### File 2: `protocol/src/encode.ts`
+
+```ts
+import type { RespItem, RespValue } from "./types.js";
+
+const CRLF = Buffer.from("\r\n");
+
+/** Encodes one RESP value into the bytes sent on the wire. */
+export function encode(value: RespValue): Buffer {
+  if (value.kind !== "array") return Buffer.concat(encodeItem(value));
+  if (value.items === null) return Buffer.from("*-1\r\n");
+  const parts: Buffer[] = [Buffer.from(`*${value.items.length}\r\n`)];
+  for (const item of value.items) parts.push(...encodeItem(item));
+  return Buffer.concat(parts);
+}
+
+/** Encodes a command: an array of bulk strings. Strings are sent as UTF-8. */
+export function encodeCommand(args: readonly (string | Buffer)[]): Buffer {
+  return encode({
+    kind: "array",
+    items: args.map((arg) => ({ kind: "bulk", value: Buffer.from(arg) })),
+  });
+}
+
+function encodeItem(item: RespItem): Buffer[] {
+  switch (item.kind) {
+    case "simple":
+      return [Buffer.from(`+${oneLine(item.value)}\r\n`)];
+    case "error":
+      return [Buffer.from(`-${oneLine(item.message)}\r\n`)];
+    case "integer":
+      return [Buffer.from(`:${item.value}\r\n`)];
+    case "bulk":
+      if (item.value === null) return [Buffer.from("$-1\r\n")];
+      // The length goes first, so the bytes themselves may contain anything, even \r\n.
+      return [Buffer.from(`$${item.value.length}\r\n`), item.value, CRLF];
+  }
+}
+
+/** A simple string or error ends at the first \r\n, so it must not contain line breaks. */
+function oneLine(text: string): string {
+  return text.replaceAll("\r", " ").replaceAll("\n", " ");
+}
+```
+
+- `encode(value)`: one value → its bytes. An array is its header `*n\r\n` followed by each item.
+- **Bulk strings**: `$<length>\r\n`, then the raw bytes **as a separate Buffer** (no copy into a
+  string, no encoding), then `\r\n`. `Buffer.concat` joins the parts once.
+- `encodeCommand(args)`: what a client sends, an array of bulk strings. `Buffer.from(arg)` turns a
+  string into UTF-8 bytes and copies a Buffer.
+- **`oneLine`**: a simple string or an error ends at the first `\r\n`. If an error message
+  contained one, the client would read the rest as the start of the next reply, and every reply
+  after it would be matched to the wrong command. Replacing line breaks makes that impossible.
+- `const parts: Buffer[]`: the explicit type is needed because newer `@types/node` makes
+  `Buffer` generic; without it, TypeScript infers a narrower Buffer type and refuses to push the
+  value Buffers into the array.
+
+### File 3: `protocol/src/decoder.ts`
+
+The heart of the stage: bytes arrive in chunks cut anywhere; values come out.
+
+```ts
+import { ProtocolError, type RespItem, type RespValue } from "./types.js";
+
+export interface DecoderLimits {
+  /** Longest bulk string accepted, in bytes. */
+  maxBulkLength: number;
+  /** Most items accepted in one array. */
+  maxArrayLength: number;
+}
+
+const DEFAULT_LIMITS: DecoderLimits = { maxBulkLength: 16 * 1024 * 1024, maxArrayLength: 1024 };
+
+/** A line (`$5`, `*3`, `+OK`, `-ERR ...`) longer than this is rejected. */
+const MAX_LINE_LENGTH = 64 * 1024;
+
+/** The result of trying to parse one value at a position of a buffer. */
+type Parsed<T> = { done: true; value: T; end: number } | { done: false; needed: number };
+
+/**
+ * Turns a stream of chunks, cut anywhere, back into RESP values.
+ *
+ * Call `push(chunk)` for every chunk received, then `next()` until it returns `undefined`
+ * ("need more bytes"). `next()` throws ProtocolError if the bytes can't be RESP.
+ */
+export class RespDecoder {
+  readonly #limits: DecoderLimits;
+  /** Bytes received but not used yet, in order. Joined only when a value may be complete. */
+  #chunks: Buffer[] = [];
+  #buffered = 0;
+  /** Parsing can't succeed before at least this many bytes are buffered. */
+  #needed = 1;
+
+  constructor(limits: Partial<DecoderLimits> = {}) {
+    this.#limits = { ...DEFAULT_LIMITS, ...limits };
+  }
+
+  push(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    this.#chunks.push(chunk);
+    this.#buffered += chunk.length;
+  }
+
+  /** The next complete value, or `undefined` if more bytes are needed. */
+  next(): RespValue | undefined {
+    // Don't even look until enough bytes have arrived: a 1 MiB value arriving in 64 KiB chunks
+    // is joined and parsed once, not 16 times.
+    if (this.#buffered < this.#needed) return undefined;
+
+    const buffer = this.#join();
+    const parsed = this.#parseValue(buffer, 0);
+    if (!parsed.done) {
+      this.#needed = parsed.needed;
+      return undefined;
+    }
+    const rest = buffer.subarray(parsed.end);
+    this.#chunks = rest.length > 0 ? [rest] : [];
+    this.#buffered = rest.length;
+    this.#needed = 1;
+    return parsed.value;
+  }
+
+  /** Joins the buffered chunks into one Buffer, and keeps it, so they're only joined once. */
+  #join(): Buffer {
+    if (this.#chunks.length === 1) return this.#chunks[0]!;
+    const buffer = Buffer.concat(this.#chunks, this.#buffered);
+    this.#chunks = [buffer];
+    return buffer;
+  }
+
+  #parseValue(buffer: Buffer, start: number): Parsed<RespValue> {
+    if (buffer[start] !== ASTERISK) return this.#parseItem(buffer, start);
+
+    const header = readLine(buffer, start);
+    if (!header.done) return header;
+    const count = parseLength(header.value, "array", this.#limits.maxArrayLength);
+    if (count === null) {
+      return { done: true, value: { kind: "array", items: null }, end: header.end };
+    }
+
+    const items: RespItem[] = [];
+    let position = header.end;
+    for (let i = 0; i < count; i++) {
+      if (buffer[position] === ASTERISK) {
+        throw new ProtocolError("nested arrays are not supported");
+      }
+      const item = this.#parseItem(buffer, position);
+      if (!item.done) return item;
+      items.push(item.value);
+      position = item.end;
+    }
+    return { done: true, value: { kind: "array", items }, end: position };
+  }
+
+  #parseItem(buffer: Buffer, start: number): Parsed<RespItem> {
+    const line = readLine(buffer, start);
+    if (!line.done) return line;
+    const text = line.value;
+
+    switch (buffer[start]) {
+      case PLUS:
+        return { done: true, value: { kind: "simple", value: text }, end: line.end };
+      case MINUS:
+        return { done: true, value: { kind: "error", message: text }, end: line.end };
+      case COLON:
+        return {
+          done: true,
+          value: { kind: "integer", value: parseInteger(text) },
+          end: line.end,
+        };
+      case DOLLAR: {
+        // A length line, then exactly that many bytes, then \r\n.
+        const length = parseLength(text, "bulk string", this.#limits.maxBulkLength);
+        if (length === null) {
+          return { done: true, value: { kind: "bulk", value: null }, end: line.end };
+        }
+        const end = line.end + length + 2;
+        if (buffer.length < end) return { done: false, needed: end };
+        if (buffer[end - 2] !== CR || buffer[end - 1] !== LF) {
+          throw new ProtocolError("bulk string is not followed by \\r\\n");
+        }
+        // A copy, so the value doesn't keep the whole receive buffer alive.
+        const value = Buffer.from(buffer.subarray(line.end, end - 2));
+        return { done: true, value: { kind: "bulk", value }, end };
+      }
+      default:
+        throw new ProtocolError(
+          `unexpected byte 0x${buffer[start]!.toString(16)} at the start of a value`,
+        );
+    }
+  }
+}
+
+const ASTERISK = 0x2a; // '*'
+const PLUS = 0x2b; // '+'
+const MINUS = 0x2d; // '-'
+const COLON = 0x3a; // ':'
+const DOLLAR = 0x24; // '$'
+const CR = 0x0d; // '\r'
+const LF = 0x0a; // '\n'
+
+/** Reads the line that starts at `start`: the text after its type byte, up to \r\n. */
+function readLine(buffer: Buffer, start: number): Parsed<string> {
+  const cr = buffer.indexOf("\r\n", start);
+  if (cr === -1) {
+    // Not complete yet. But a line can't be endless: reject it before it eats all memory.
+    if (buffer.length - start > MAX_LINE_LENGTH) throw new ProtocolError("line too long");
+    return { done: false, needed: buffer.length + 1 };
+  }
+  if (cr - start > MAX_LINE_LENGTH) throw new ProtocolError("line too long");
+  return { done: true, value: buffer.toString("utf8", start + 1, cr), end: cr + 2 };
+}
+
+/** Parses an integer strictly: digits with an optional minus sign, nothing else. */
+function parseInteger(text: string): number {
+  if (!/^-?\d+$/.test(text)) throw new ProtocolError(`invalid integer "${text}"`);
+  const value = Number(text);
+  if (!Number.isSafeInteger(value)) throw new ProtocolError(`integer out of range "${text}"`);
+  return value;
+}
+
+/** Parses a length: -1 means null; otherwise 0 up to `max`. */
+function parseLength(text: string, what: string, max: number): number | null {
+  const length = parseInteger(text);
+  if (length === -1) return null;
+  if (length < 0) throw new ProtocolError(`invalid ${what} length ${length}`);
+  if (length > max) throw new ProtocolError(`${what} too long (${length} > ${max})`);
+  return length;
+}
+```
+
+**The idea: try to parse; if it's incomplete, remember how much is needed.**
+
+- `push(chunk)` only stores the chunk (`#chunks`) and counts bytes (`#buffered`). No copying.
+- `next()`:
+  1. If fewer bytes are buffered than `#needed`, return `undefined` immediately.
+  2. Join the chunks into one Buffer (`#join`) and parse **from the start of the value**.
+  3. Complete → keep only the bytes after it (`subarray`, no copy), reset `#needed` to 1, return
+     the value.
+  4. Incomplete → store the parser's best estimate of the bytes needed, return `undefined`.
+
+**Why `#needed` matters.** Without it, every new chunk of a 1 MiB value would join all chunks so
+far and re-parse: 1,024 chunks of 1 KiB means about 512 MiB copied, O(n²). With it, once the
+header `$1048576` has been read, the decoder knows the exact total and doesn't look again until
+all of it is there: **one** join. The test counts `Buffer.concat` calls to prove it.
+
+**`Parsed<T>`**: every parse step returns either `{ done: true, value, end }` (where the value
+ends) or `{ done: false, needed }`. It is never an exception, because "incomplete" is normal.
+Exceptions are only for **invalid** bytes.
+
+**The parsers**
+
+- `#parseValue`: an array is `*count\r\n` followed by `count` items. `-1` is a null array.
+  An item starting with `*` is rejected: our subset has no nested arrays.
+- `#parseItem`: reads the line, then switches on the first byte. `+`, `-` and `:` are complete
+  after their line. `$` reads a length, then needs exactly that many bytes **plus `\r\n`**, and
+  checks those two bytes really are `\r\n`: if they aren't, the length was a lie and the stream
+  can't be trusted.
+- The value is **copied** (`Buffer.from(subarray)`): a view would keep the entire receive buffer
+  in memory for as long as the value lives (the same trap as Stage 4's `LogRecord.key`).
+- `readLine`: `indexOf("\r\n")` from the start of the line.
+
+**The limits, and when they fire**
+
+- `maxBulkLength` is checked **as soon as the length line arrives**, before any of the value. A
+  client announcing `$4000000000` is rejected after 13 bytes, not after 4 GB.
+- `maxArrayLength`: same, for the number of items.
+- `MAX_LINE_LENGTH` (64 KiB): a line with no `\r\n` would otherwise be buffered forever.
+- `parseInteger` is **strict**: `/^-?\d+$/` rejects `5x`, `1.5`, ` 5` and empty strings, which
+  `Number()` or `parseInt()` would quietly accept or misread.
+- Byte values are named constants (`ASTERISK = 0x2a`) because the code compares raw bytes, not
+  characters.
+
+### File 4: `protocol/src/index.ts`
+
+```ts
+export { RespDecoder, type DecoderLimits } from "./decoder.js";
+export { encode, encodeCommand } from "./encode.js";
+export { ProtocolError, type RespItem, type RespValue } from "./types.js";
+```
+
+### File 5: `server/src/commands.ts`
+
+```ts
+import { type KV, KVError } from "@kvdb/engine";
+import type { RespValue } from "@kvdb/protocol";
+
+export interface CommandResult {
+  reply: RespValue;
+  /** Close the connection once the reply is sent (QUIT). */
+  close?: boolean;
+}
+
+interface Command {
+  /** How many arguments it takes, not counting the command name. */
+  minArgs: number;
+  maxArgs: number;
+  run(db: KV, args: Buffer[]): Promise<CommandResult>;
+}
+
+const OK: CommandResult = { reply: { kind: "simple", value: "OK" } };
+
+const integer = (value: number): CommandResult => ({ reply: { kind: "integer", value } });
+const bulk = (value: Buffer | null): CommandResult => ({ reply: { kind: "bulk", value } });
+const json = (value: unknown): CommandResult => bulk(Buffer.from(JSON.stringify(value)));
+const error = (message: string): CommandResult => ({ reply: { kind: "error", message } });
+
+/** Every command the server understands (ADR-0008). Names are matched in upper case. */
+const COMMANDS = new Map<string, Command>([
+  [
+    "PING",
+    {
+      minArgs: 0,
+      maxArgs: 1,
+      run: async (_db, args) =>
+        args[0] === undefined ? { reply: { kind: "simple", value: "PONG" } } : bulk(args[0]),
+    },
+  ],
+  [
+    "GET",
+    { minArgs: 1, maxArgs: 1, run: async (db, args) => bulk((await db.get(args[0]!)) ?? null) },
+  ],
+  [
+    "SET",
+    {
+      minArgs: 2,
+      maxArgs: 2,
+      run: async (db, args) => {
+        await db.set(args[0]!, args[1]!);
+        return OK;
+      },
+    },
+  ],
+  [
+    "DEL",
+    {
+      minArgs: 1,
+      maxArgs: Infinity,
+      run: async (db, keys) => {
+        let deleted = 0;
+        for (const key of keys) if (await db.delete(key)) deleted++;
+        return integer(deleted);
+      },
+    },
+  ],
+  [
+    "EXISTS",
+    {
+      minArgs: 1,
+      maxArgs: Infinity,
+      run: async (db, keys) => {
+        // The engine has no has(), so this reads each value: fine for now.
+        let found = 0;
+        for (const key of keys) if ((await db.get(key)) !== undefined) found++;
+        return integer(found);
+      },
+    },
+  ],
+  ["STATS", { minArgs: 0, maxArgs: 0, run: async (db) => json(db.stats()) }],
+  ["COMPACT", { minArgs: 0, maxArgs: 0, run: async (db) => json(await db.compact()) }],
+  ["QUIT", { minArgs: 0, maxArgs: 0, run: async () => ({ ...OK, close: true }) }],
+]);
+
+/**
+ * Runs one request (the command name followed by its arguments) and returns the reply.
+ * Never throws: every failure becomes an error reply, and the connection stays usable.
+ */
+export async function execute(db: KV, request: Buffer[]): Promise<CommandResult> {
+  const [nameBytes, ...args] = request;
+  if (nameBytes === undefined) return error("ERR empty command");
+  const name = nameBytes.toString("latin1").toUpperCase();
+  const command = COMMANDS.get(name);
+  if (command === undefined) return error(`ERR unknown command '${name.slice(0, 64)}'`);
+  if (args.length < command.minArgs || args.length > command.maxArgs) {
+    return error(`ERR wrong number of arguments for '${name}'`);
+  }
+
+  try {
+    return await command.run(db, args);
+  } catch (err) {
+    // Engine errors carry a stable code (INVALID_KEY, STORAGE_FAILED...): it becomes the first
+    // word of the error, as in Redis, so clients can tell them apart.
+    if (err instanceof KVError) return error(`${err.code} ${err.message}`);
+    // Anything else is a bug in the server. Log it, but don't kill every other client.
+    console.error("kvdb: command failed", err);
+    return error("ERR internal error");
+  }
+}
+```
+
+- **A table, not a `switch`.** Each command declares its argument count (`minArgs`, `maxArgs`)
+  and its `run` function. `execute` does the shared work once: look up the name, check the count,
+  catch errors. Adding a command means adding one entry.
+- **Case-insensitive names**: `toString("latin1").toUpperCase()`. `latin1` maps every byte to a
+  character, so even garbage bytes in a name can't throw; the name is cut to 64 characters in the
+  error message.
+- `args[0]!`: the `!` tells TypeScript "this exists". It is safe because the argument count was
+  checked just before; `noUncheckedIndexedAccess` would otherwise make every `args[i]` possibly
+  `undefined`.
+- `DEL` runs the deletes one after another and counts the `true`s. A duplicate key counts once,
+  because the second delete finds nothing. `EXISTS` counts duplicates twice, as Redis does.
+- `STATS` and `COMPACT` reply with **JSON in a bulk string**, like Redis's `INFO` replies with
+  text. The dashboard will parse it.
+- **Errors never escape `execute`.** A `KVError` becomes `-<code> <message>`, e.g.
+  `-INVALID_KEY key must be non empty`, so clients can tell errors apart by their first word.
+  Anything else is a bug in the server: it is logged and answered with `ERR internal error`,
+  rather than crashing a server that other clients are using.
+
+### File 6: `server/src/connection.ts`
+
+The most delicate file: it decides **when** each command runs and when to stop listening.
+
+```ts
+import type { Socket } from "node:net";
+import type { KV } from "@kvdb/engine";
+import { ProtocolError, RespDecoder, type RespValue, encode } from "@kvdb/protocol";
+import { type CommandResult, execute } from "./commands.js";
+
+export interface ConnectionLimits {
+  maxBulkLength: number;
+  maxArrayLength: number;
+  /** Stop reading a client's commands while this many of them are waiting or running. */
+  maxPending: number;
+}
+
+/** A snapshot of one connection, for tests and (later) the dashboard. */
+export interface ConnectionInfo {
+  id: number;
+  remoteAddress: string;
+  /** Commands finished so far. */
+  commands: number;
+  /** Commands received and not finished yet. */
+  pending: number;
+  /** True while the server has stopped reading from this client (backpressure). */
+  paused: boolean;
+  /** Reply bytes written but not yet handed to the OS: what a slow reader costs us. */
+  bufferedBytes: number;
+}
+
+/** How long a closing connection may take before it's cut off. */
+const SHUTDOWN_TIMEOUT_MS = 5000;
+
+/**
+ * One client. Commands run one at a time in the order they arrived, so replies go out in
+ * that order too, and a command always sees the effects of the ones before it.
+ */
+export class Connection {
+  readonly id: number;
+  readonly #socket: Socket;
+  readonly #db: KV;
+  readonly #decoder: RespDecoder;
+  readonly #maxPending: number;
+  /** Resolves when the socket is fully closed. */
+  readonly closed: Promise<void>;
+  /** Each command waits for this promise: the previous command. */
+  #queue: Promise<void> = Promise.resolve();
+  #pending = 0;
+  #commands = 0;
+  /** No new commands are taken (protocol error, QUIT, or the server is shutting down). */
+  #stopped = false;
+  /** A reply asked to close the connection: commands still queued are skipped. */
+  #closing = false;
+  /** The client has finished sending (half-close). Its commands still get their replies. */
+  #inputEnded = false;
+
+  constructor(id: number, socket: Socket, db: KV, limits: ConnectionLimits) {
+    this.id = id;
+    this.#socket = socket;
+    this.#db = db;
+    this.#decoder = new RespDecoder(limits);
+    this.#maxPending = limits.maxPending;
+    this.closed = new Promise((resolve) => socket.once("close", () => resolve()));
+
+    socket.on("data", (chunk: Buffer) => {
+      if (this.#stopped) return; // ignore anything sent after QUIT or a protocol error
+      this.#decoder.push(chunk);
+      this.#readCommands();
+    });
+    socket.on("end", () => {
+      this.#inputEnded = true;
+      this.#readCommands();
+      this.#maybeEnd();
+    });
+    socket.on("drain", () => this.#updateFlow());
+    // Without an "error" listener, one client's ECONNRESET would crash the whole server.
+    // Node destroys the socket after the error; "close" follows.
+    socket.on("error", () => undefined);
+  }
+
+  info(): ConnectionInfo {
+    return {
+      id: this.id,
+      remoteAddress: `${this.#socket.remoteAddress}:${this.#socket.remotePort}`,
+      commands: this.#commands,
+      pending: this.#pending,
+      paused: this.#socket.isPaused(),
+      bufferedBytes: this.#socket.writableLength,
+    };
+  }
+
+  /** Graceful close: finish the commands already received, send their replies, then close. */
+  async shutdown(): Promise<void> {
+    this.#stopped = true;
+    this.#maybeEnd();
+    const timer = setTimeout(() => this.#socket.destroy(), SHUTDOWN_TIMEOUT_MS);
+    await this.closed;
+    clearTimeout(timer);
+  }
+
+  /** Takes complete commands from the decoder, as long as there is room in the queue. */
+  #readCommands(): void {
+    while (!this.#stopped && this.#pending < this.#maxPending) {
+      let request: Buffer[];
+      try {
+        const value = this.#decoder.next();
+        if (value === undefined) break; // need more bytes
+        request = toRequest(value);
+      } catch (err) {
+        if (!(err instanceof ProtocolError)) throw err;
+        // We no longer know where the next command starts: reply (after the replies already
+        // owed), then close.
+        this.#stopped = true;
+        const reply: RespValue = { kind: "error", message: `ERR protocol error: ${err.message}` };
+        this.#enqueue(async () => ({ reply, close: true }));
+        break;
+      }
+      this.#enqueue(() => execute(this.#db, request));
+    }
+    this.#updateFlow();
+  }
+
+  #enqueue(run: () => Promise<CommandResult>): void {
+    this.#pending++;
+    this.#queue = this.#queue
+      .then(async () => {
+        // Commands already received would keep producing replies even while the socket is
+        // paused. So don't start the next one while the client is behind on reading.
+        await this.#repliesFlushed();
+        if (this.#closing) return;
+        const { reply, close } = await run();
+        this.#commands++;
+        if (this.#socket.writable) this.#socket.write(encode(reply));
+        if (close) {
+          this.#closing = true;
+          this.#stopped = true;
+        }
+      })
+      .catch((err: unknown) => {
+        // execute() never throws, so this is a bug: drop the client rather than the server.
+        console.error("kvdb: connection failed", err);
+        this.#socket.destroy();
+      })
+      .finally(() => {
+        this.#pending--;
+        this.#readCommands(); // there is room in the queue again
+        this.#maybeEnd();
+      });
+  }
+
+  /** Resolves when the replies sent so far are flushed to the OS (or the socket is closed). */
+  #repliesFlushed(): Promise<void> {
+    const socket = this.#socket;
+    if (!socket.writableNeedDrain || socket.destroyed) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = (): void => {
+        socket.off("drain", done);
+        socket.off("close", done);
+        resolve();
+      };
+      socket.on("drain", done);
+      socket.on("close", done);
+    });
+  }
+
+  /** Pauses reading while the client is ahead of us; resumes when it isn't any more. */
+  #updateFlow(): void {
+    if (this.#socket.destroyed) return;
+    // writableNeedDrain: write() returned false and "drain" hasn't fired yet, so the client is
+    // not reading its replies fast enough.
+    const busy = this.#pending >= this.#maxPending || this.#socket.writableNeedDrain;
+    if (busy) this.#socket.pause();
+    else if (this.#socket.isPaused()) this.#socket.resume();
+  }
+
+  /** Ends our side of the connection once nothing is left to do. */
+  #maybeEnd(): void {
+    if (this.#pending > 0 || this.#socket.writableEnded) return;
+    if (this.#stopped || this.#inputEnded) this.#socket.end();
+  }
+}
+
+/** A request must be an array of bulk strings: the command name, then its arguments. */
+function toRequest(value: RespValue): Buffer[] {
+  if (value.kind !== "array" || value.items === null) {
+    throw new ProtocolError("a request must be an array of bulk strings");
+  }
+  return value.items.map((item) => {
+    if (item.kind !== "bulk" || item.value === null) {
+      throw new ProtocolError("a request must be an array of bulk strings");
+    }
+    return item.value;
+  });
+}
+```
+
+**State**
+
+| Field         | Meaning                                                                       |
+| ------------- | ----------------------------------------------------------------------------- |
+| `#queue`      | The previous command's promise: each command waits for it                     |
+| `#pending`    | Commands decoded and not finished yet                                         |
+| `#stopped`    | Take no new commands: after a protocol error, QUIT, or during shutdown        |
+| `#closing`    | A reply asked to close: commands still queued are skipped                     |
+| `#inputEnded` | The client half-closed: no more bytes will arrive, but replies are still owed |
+
+**Events**
+
+- `"data"`: push the chunk into the decoder, then `#readCommands()`. Data after a stop is ignored.
+- `"end"`: the client finished sending. Read whatever complete commands are left; end our side
+  only once they're answered (`#maybeEnd`).
+- `"drain"`: the OS took the buffered replies: reading may resume.
+- `"error"`: an empty listener. **Without one, a single client's reset connection
+  (`ECONNRESET`) would be an unhandled error and crash the whole server.** Node destroys the
+  socket anyway, and `"close"` follows.
+
+**`#readCommands()`: decode only while there's room**
+
+- The loop stops when the decoder needs more bytes, when `#pending` reaches `maxPending`, or when
+  the connection is stopped. Bytes beyond that stay in the decoder until a command finishes and
+  `finally` calls `#readCommands()` again.
+- A `ProtocolError` doesn't reply at once: the error reply is **queued like a command**, so it
+  goes out after the replies already owed, in order. Then the connection closes.
+
+**`#enqueue()`: one command at a time**
+
+1. Wait for the previous command (`this.#queue.then`).
+2. **Wait until earlier replies are flushed** (`#repliesFlushed`): see "What building it taught
+   us".
+3. Skip if a QUIT or protocol error came before.
+4. Run the command, write the reply, mark `close` if asked.
+5. `.catch`: `execute()` never throws, so this only runs on a bug; that client is dropped.
+6. `.finally`: one less pending; read more commands; maybe end.
+
+The chain is built with `.then().catch().finally()` and stored in `#queue`, so the next command
+waits for **all** of it, including the bookkeeping.
+
+**`#updateFlow()`: backpressure, part 1.** The socket is paused while too many commands are
+pending or `writableNeedDrain` is true (`write()` returned `false` and `"drain"` hasn't fired).
+While paused, Node stops reading from the OS; the OS's receive buffer fills, and TCP tells the
+client to stop sending.
+
+**`#repliesFlushed()`: backpressure, part 2.** Resolves at once if nothing is backed up;
+otherwise on `"drain"`, or on `"close"` (so it can't wait forever on a dead socket). Both
+listeners are removed when either fires.
+
+**`shutdown()`**: stop taking commands, end once the pending ones are done, and destroy the socket
+after 5 seconds if the client never closes its side.
+
+**`toRequest()`**: a request must be an array of bulk strings. Anything else (`+PING`, an
+integer, a null) is a protocol error.
+
+### File 7: `server/src/server.ts`
+
+```ts
+import { type AddressInfo, type Server, type Socket, createServer } from "node:net";
+import { type KV, MAX_VALUE_SIZE } from "@kvdb/engine";
+import { Connection, type ConnectionInfo, type ConnectionLimits } from "./connection.js";
+
+export const DEFAULT_HOST = "127.0.0.1";
+export const DEFAULT_PORT = 7379;
+
+export interface ServerOptions {
+  /** Default 127.0.0.1: only programs on this machine can connect. */
+  host?: string;
+  /** Default 7379. 0 picks a free port (tests). */
+  port?: number;
+  /** Default 1,000. */
+  maxPendingPerConnection?: number;
+}
+
+/** A TCP server that gives clients access to one open database (ADR-0008). */
+export class KVServer {
+  readonly #db: KV;
+  readonly #limits: ConnectionLimits;
+  readonly #server: Server;
+  readonly #connections = new Set<Connection>();
+  #nextId = 1;
+
+  private constructor(db: KV, limits: ConnectionLimits) {
+    this.#db = db;
+    this.#limits = limits;
+    // allowHalfOpen: when a client finishes sending, keep our side open until its replies are
+    // sent. Otherwise `printf "..." | nc` style clients would lose their last replies.
+    this.#server = createServer({ allowHalfOpen: true }, (socket) => this.#accept(socket));
+  }
+
+  /** Starts listening. The database stays owned by the caller: close it after `close()`. */
+  static async start(db: KV, options: ServerOptions = {}): Promise<KVServer> {
+    const server = new KVServer(db, {
+      maxBulkLength: MAX_VALUE_SIZE,
+      maxArrayLength: 1024,
+      maxPending: options.maxPendingPerConnection ?? 1000,
+    });
+    await server.#listen(options.port ?? DEFAULT_PORT, options.host ?? DEFAULT_HOST);
+    return server;
+  }
+
+  /** The port it listens on (useful with port 0). */
+  get port(): number {
+    return (this.#server.address() as AddressInfo).port;
+  }
+
+  connections(): ConnectionInfo[] {
+    return [...this.#connections].map((connection) => connection.info());
+  }
+
+  /**
+   * Graceful shutdown: stop accepting connections, let every client's received commands
+   * finish and get their replies, then close the connections.
+   */
+  async close(): Promise<void> {
+    const stopped = new Promise<void>((resolve) => this.#server.close(() => resolve()));
+    await Promise.all([...this.#connections].map((connection) => connection.shutdown()));
+    await stopped;
+  }
+
+  #listen(port: number, host: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.#server.once("error", reject); // e.g. EADDRINUSE: the port is taken
+      this.#server.listen(port, host, () => {
+        this.#server.off("error", reject);
+        resolve();
+      });
+    });
+  }
+
+  #accept(socket: Socket): void {
+    // Send small replies at once instead of waiting to batch them (Nagle's algorithm).
+    socket.setNoDelay(true);
+    const connection = new Connection(this.#nextId++, socket, this.#db, this.#limits);
+    this.#connections.add(connection);
+    void connection.closed.then(() => this.#connections.delete(connection));
+  }
+}
+```
+
+- **`allowHalfOpen: true`.** By default, when a client half-closes (finishes sending), Node ends
+  our side straight away, and the replies still being computed are lost. Tools like
+  `printf "..." | nc` do exactly that. With `allowHalfOpen`, the connection decides when to end
+  (`#maybeEnd`).
+- **`setNoDelay(true)`** turns off Nagle's algorithm, which holds small packets back for up to
+  ~40 ms hoping to batch them. For a request/reply protocol, that's pure added latency.
+- **`static async start()`**, like `KV.open()`: a constructor can't `await` the `listen()`.
+  `#listen` turns the callback API into a promise, and turns an `"error"` (e.g. `EADDRINUSE`, the
+  port is taken) into a rejection.
+- **The server doesn't own the database.** It's given an open `KV`, and the caller closes it
+  after `server.close()`. Clear ownership makes the shutdown order obvious.
+- `port`: the real port, useful with `port: 0` (the OS picks a free one: no clashes between
+  parallel tests).
+- `connections()`: a snapshot for tests now, and for the dashboard in Stage 8.
+- `close()`: `server.close()` stops accepting at once, and calls back when every connection has
+  closed; meanwhile each connection shuts down gracefully.
+- `void connection.closed.then(...)`: `void` tells the linter the promise is intentionally not
+  awaited (`no-floating-promises`).
+
+### File 8: `server/src/main.ts`
+
+```ts
+#!/usr/bin/env node
+// Runs the server: node packages/server/dist/main.js --dir ./data --port 7379
+import path from "node:path";
+import { parseArgs } from "node:util";
+import { KV } from "@kvdb/engine";
+import { DEFAULT_HOST, DEFAULT_PORT, KVServer } from "./server.js";
+
+const { values } = parseArgs({
+  options: {
+    dir: { type: "string", default: "./data" },
+    host: { type: "string", default: DEFAULT_HOST },
+    port: { type: "string", default: String(DEFAULT_PORT) },
+  },
+});
+
+const port = Number(values.port);
+if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  throw new Error(`--port must be a number from 0 to 65535, got "${values.port}"`);
+}
+
+const db = await KV.open(values.dir);
+if (db.recovery.truncatedBytes > 0) {
+  console.log(`recovered from a crash: cut ${db.recovery.truncatedBytes} bytes of torn tail`);
+}
+const server = await KVServer.start(db, { host: values.host, port });
+console.log(`kvdb listening on ${values.host}:${server.port}, data in ${path.resolve(values.dir)}`);
+
+let stopping = false;
+
+async function shutdown(signal: string): Promise<void> {
+  if (stopping) {
+    console.log("second signal: exiting now");
+    process.exit(1);
+  }
+  stopping = true;
+  console.log(`${signal}: finishing requests, then closing`);
+  await server.close(); // replies to everything already received
+  await db.close(); // queued writes reach the disk
+  console.log("closed");
+}
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    shutdown(signal).catch((err: unknown) => {
+      console.error("shutdown failed", err);
+      process.exit(1);
+    });
+  });
+}
+```
+
+- `#!/usr/bin/env node` (the "shebang"): on Linux and macOS, lets the file run as a command. On
+  Windows it's ignored. TypeScript keeps it in the output.
+- **`parseArgs`** (built into Node) reads `--dir`, `--host`, `--port`. Values are strings; the
+  port is checked before use.
+- **Top-level `await`**: allowed in ES modules, so start-up reads top to bottom.
+- **Shutdown order**: `server.close()` first (answer everything already received), then
+  `db.close()` (queued writes reach the disk). The other way round, in-flight commands would hit a
+  closed database.
+- **A second Ctrl+C exits at once**, for when a graceful shutdown hangs.
+- `.catch` on `shutdown()`: an error during shutdown is logged and exits with code 1, instead of
+  becoming an unhandled rejection.
+- On Windows, `SIGINT` is delivered for Ctrl+C in a terminal; `SIGTERM` from another process is
+  not delivered to handlers (Windows simply terminates the process).
+
+### File 9: `server/src/index.ts`
+
+```ts
+export { KVServer, DEFAULT_HOST, DEFAULT_PORT, type ServerOptions } from "./server.js";
+export type { ConnectionInfo } from "./connection.js";
+```
+
+### File 10: `client/src/client.ts`
+
+```ts
+import { type Socket, connect } from "node:net";
+import { ProtocolError, RespDecoder, type RespValue, encodeCommand } from "@kvdb/protocol";
+
+/** The server answered with an error reply. `code` is its first word, e.g. INVALID_KEY. */
+export class ServerError extends Error {
+  readonly code: string;
+  constructor(message: string) {
+    super(message);
+    this.name = "ServerError";
+    this.code = message.split(" ", 1)[0] ?? "ERR";
+  }
+}
+
+/** The connection failed or was closed: the command may or may not have been run. */
+export class ConnectionError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ConnectionError";
+  }
+}
+
+export interface ClientOptions {
+  /** Default 127.0.0.1. */
+  host?: string;
+  /** Default 7379. */
+  port?: number;
+}
+
+/** A command sent and waiting for its reply. */
+interface Waiting {
+  resolve(value: RespValue): void;
+  reject(error: Error): void;
+}
+
+type Key = string | Buffer;
+
+/**
+ * A client for the kvdb server. Commands may be sent without waiting for earlier ones
+ * (pipelining): replies come back in order, and each is matched to the oldest waiting command.
+ */
+export class KVClient {
+  readonly #socket: Socket;
+  readonly #decoder = new RespDecoder();
+  /** Commands sent, oldest first, waiting for their replies. */
+  readonly #waiting: Waiting[] = [];
+  readonly #closed: Promise<void>;
+  /** Set once the connection is unusable: every later command fails with it. */
+  #failure: ConnectionError | undefined;
+
+  private constructor(socket: Socket) {
+    this.#socket = socket;
+    this.#closed = new Promise((resolve) => socket.once("close", () => resolve()));
+    socket.on("data", (chunk: Buffer) => this.#onData(chunk));
+    socket.on("error", (err) => this.#fail(new ConnectionError(err.message, { cause: err })));
+    socket.on("close", () => this.#fail(new ConnectionError("connection closed")));
+  }
+
+  static connect(options: ClientOptions = {}): Promise<KVClient> {
+    return new Promise((resolve, reject) => {
+      const socket = connect({
+        host: options.host ?? "127.0.0.1",
+        port: options.port ?? 7379,
+        noDelay: true,
+      });
+      socket.once("error", reject); // e.g. ECONNREFUSED: no server on that port
+      socket.once("connect", () => {
+        socket.off("error", reject);
+        resolve(new KVClient(socket));
+      });
+    });
+  }
+
+  /** Sends any command. Resolves with the reply; an error reply rejects with ServerError. */
+  command(...args: Key[]): Promise<RespValue> {
+    if (this.#failure) return Promise.reject(this.#failure);
+    return new Promise((resolve, reject) => {
+      this.#waiting.push({ resolve, reject });
+      this.#socket.write(encodeCommand(args));
+    });
+  }
+
+  async ping(): Promise<string> {
+    const reply = await this.command("PING");
+    return reply.kind === "simple" ? reply.value : unexpected(reply);
+  }
+
+  async get(key: Key): Promise<Buffer | undefined> {
+    const reply = await this.command("GET", key);
+    return reply.kind === "bulk" ? (reply.value ?? undefined) : unexpected(reply);
+  }
+
+  async set(key: Key, value: Key): Promise<void> {
+    const reply = await this.command("SET", key, value);
+    if (reply.kind !== "simple") unexpected(reply);
+  }
+
+  /** Deletes keys. Returns how many existed. */
+  async delete(...keys: Key[]): Promise<number> {
+    return integerReply(await this.command("DEL", ...keys));
+  }
+
+  /** Returns how many of the keys exist. */
+  async exists(...keys: Key[]): Promise<number> {
+    return integerReply(await this.command("EXISTS", ...keys));
+  }
+
+  /** The server's `db.stats()`. Untrusted JSON from the network: check it before relying on it. */
+  async stats(): Promise<unknown> {
+    return jsonReply(await this.command("STATS"));
+  }
+
+  /** Runs `db.compact()` on the server and returns its result. */
+  async compact(): Promise<unknown> {
+    return jsonReply(await this.command("COMPACT"));
+  }
+
+  /** Waits for the replies already owed, then closes the connection. */
+  async close(): Promise<void> {
+    this.#socket.end();
+    await this.#closed;
+  }
+
+  #onData(chunk: Buffer): void {
+    this.#decoder.push(chunk);
+    for (;;) {
+      let reply: RespValue | undefined;
+      try {
+        reply = this.#decoder.next();
+      } catch (err) {
+        if (!(err instanceof ProtocolError)) throw err;
+        this.#fail(new ConnectionError(`bad reply from server: ${err.message}`, { cause: err }));
+        this.#socket.destroy();
+        return;
+      }
+      if (reply === undefined) return;
+
+      const waiting = this.#waiting.shift();
+      if (waiting === undefined) {
+        this.#fail(new ConnectionError("reply received for no command"));
+        this.#socket.destroy();
+        return;
+      }
+      if (reply.kind === "error") waiting.reject(new ServerError(reply.message));
+      else waiting.resolve(reply);
+    }
+  }
+
+  /** Marks the connection unusable and rejects every command still waiting. */
+  #fail(error: ConnectionError): void {
+    this.#failure ??= error;
+    for (const waiting of this.#waiting.splice(0)) waiting.reject(this.#failure);
+  }
+}
+
+function integerReply(reply: RespValue): number {
+  return reply.kind === "integer" ? reply.value : unexpected(reply);
+}
+
+function jsonReply(reply: RespValue): unknown {
+  return reply.kind === "bulk" && reply.value !== null
+    ? JSON.parse(reply.value.toString("utf8"))
+    : unexpected(reply);
+}
+
+function unexpected(reply: RespValue): never {
+  throw new ProtocolError(`unexpected ${reply.kind} reply`);
+}
+```
+
+- **Matching replies to commands.** `#waiting` is a FIFO queue: every command pushes its
+  `resolve`/`reject` and writes its bytes; every decoded reply is given to the **oldest** waiting
+  command (`shift()`). This only works because the server replies in order.
+- **Pipelining for free**: `command()` doesn't wait for anything before writing, so
+  `Promise.all([get(a), get(b), get(c)])` sends three commands in one go.
+- **Two error classes**, because they mean different things to the caller:
+  - `ServerError`: the server answered "no" (`code` = first word, e.g. `INVALID_KEY`). The
+    connection is fine.
+  - `ConnectionError`: the connection broke. **The command may or may not have run**; the client
+    can't know.
+- `#fail()`: on any connection problem, every waiting command is rejected, and `#failure` makes
+  every **later** command fail immediately too. `??=` keeps the first (most informative) error.
+- A reply nobody asked for, or bytes that aren't RESP, mean client and server disagree about the
+  stream: the client gives up on the connection.
+- Typed helpers (`get`, `set`, `delete`...) check the reply's **kind**: a server that answered a
+  `GET` with an integer is broken, and `unexpected()` says so instead of returning nonsense.
+  Its return type `never` means "this function always throws".
+- `stats()` returns **`unknown`**: it's JSON from the network, and TypeScript should force the
+  caller to check it before trusting its shape.
+- `close()` uses `end()`, not `destroy()`: it sends a FIN after the commands already written, so
+  their replies still arrive before the connection closes.
+
+### File 11: `client/src/index.ts`
+
+```ts
+export { KVClient, ServerError, ConnectionError, type ClientOptions } from "./client.js";
+```
+
+### The tests
+
+| File                            | Tests | What it proves                                                                                                                                      |
+| ------------------------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `protocol/test/decoder.test.ts` | 30    | Every kind of value; binary safety; **every** split of a stream into two chunks, and byte by byte; one join for a large value; every protocol error |
+| `server/test/server.test.ts`    | 21    | Every command and error; pipelining and order; GET sees the SET before it; half-close; protocol errors; QUIT; backpressure; graceful close          |
+| `client/test/client.test.ts`    | 7     | Against a **fake** server: refused connection, pipelined replies, split replies, error codes, a dropped connection, garbage replies                 |
+
+Total: **143 tests** (85 engine + 58 new).
+
+```ts
+import { describe, expect, it, vi } from "vitest";
+import {
+  ProtocolError,
+  RespDecoder,
+  type RespItem,
+  type RespValue,
+  encode,
+  encodeCommand,
+} from "../src/index.js";
+
+const b = (s: string): Buffer => Buffer.from(s, "latin1");
+
+/** Feeds `chunks` to a fresh decoder and returns every value it produces. */
+function decodeAll(chunks: Buffer[], decoder = new RespDecoder()): RespValue[] {
+  const values: RespValue[] = [];
+  for (const chunk of chunks) {
+    decoder.push(chunk);
+    for (let value = decoder.next(); value !== undefined; value = decoder.next()) {
+      values.push(value);
+    }
+  }
+  return values;
+}
+
+const bulk = (s: string | null): RespItem => ({
+  kind: "bulk",
+  value: s === null ? null : b(s),
+});
+
+describe("RespDecoder", () => {
+  describe("each kind of value", () => {
+    const cases: [string, string, RespValue][] = [
+      ["simple string", "+OK\r\n", { kind: "simple", value: "OK" }],
+      ["error", "-ERR boom\r\n", { kind: "error", message: "ERR boom" }],
+      ["integer", ":42\r\n", { kind: "integer", value: 42 }],
+      ["negative integer", ":-7\r\n", { kind: "integer", value: -7 }],
+      ["bulk string", "$5\r\nhello\r\n", bulk("hello")],
+      ["empty bulk string", "$0\r\n\r\n", bulk("")],
+      ["null bulk string", "$-1\r\n", bulk(null)],
+      ["null array", "*-1\r\n", { kind: "array", items: null }],
+      ["empty array", "*0\r\n", { kind: "array", items: [] }],
+    ];
+    for (const [name, wire, expected] of cases) {
+      it(`decodes a ${name}`, () => {
+        expect(decodeAll([b(wire)])).toEqual([expected]);
+      });
+    }
+
+    it("decodes a command (an array of bulk strings)", () => {
+      expect(decodeAll([b("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhello\r\n")])).toEqual([
+        { kind: "array", items: [bulk("SET"), bulk("k"), bulk("hello")] },
+      ]);
+    });
+
+    it("is binary-safe: a bulk string may contain \\r\\n and any byte", () => {
+      const value = Buffer.from([0, 13, 10, 255, 13, 10, 36, 42]);
+      const [decoded] = decodeAll([encodeCommand(["SET", "k", value])]);
+      expect(decoded).toEqual({
+        kind: "array",
+        items: [bulk("SET"), bulk("k"), { kind: "bulk", value }],
+      });
+    });
+  });
+
+  describe("a stream cut anywhere (TCP keeps no message boundaries)", () => {
+    // Three values, one of them with \r\n inside a bulk string.
+    const stream = Buffer.concat([
+      encodeCommand(["SET", "key", "a\r\nb"]),
+      encode({ kind: "integer", value: 12 }),
+      encodeCommand(["GET", "key"]),
+    ]);
+    const expected = decodeAll([stream]);
+
+    it("finds all the values in one chunk", () => {
+      expect(expected).toHaveLength(3);
+    });
+
+    it("gives the same values for every split into two chunks", () => {
+      for (let cut = 0; cut <= stream.length; cut++) {
+        const values = decodeAll([stream.subarray(0, cut), stream.subarray(cut)]);
+        expect(values, `cut at ${cut}`).toEqual(expected);
+      }
+    });
+
+    it("gives the same values when fed one byte at a time", () => {
+      const bytes = [...stream].map((byte) => Buffer.from([byte]));
+      expect(decodeAll(bytes)).toEqual(expected);
+    });
+
+    it("returns undefined, not an error, while a value is incomplete", () => {
+      const decoder = new RespDecoder();
+      decoder.push(stream.subarray(0, 10));
+      expect(decoder.next()).toBeUndefined();
+      expect(decoder.next()).toBeUndefined();
+    });
+
+    it("joins a large value's chunks once, not once per chunk", () => {
+      const wire = encodeCommand(["SET", "k", Buffer.alloc(1024 * 1024, 7)]);
+      const decoder = new RespDecoder();
+      const concat = vi.spyOn(Buffer, "concat");
+      try {
+        for (let i = 0; i < wire.length; i += 1024) {
+          decoder.push(wire.subarray(i, i + 1024));
+          decoder.next();
+        }
+        // Once the header said "1 MiB follows", it waited for all of it: one join, not 1,024.
+        expect(concat).toHaveBeenCalledTimes(1);
+      } finally {
+        concat.mockRestore();
+      }
+    });
+  });
+
+  describe("protocol errors", () => {
+    const bad: [string, string][] = [
+      ["an unknown type byte (inline commands are not supported)", "PING\r\n"],
+      ["a length that is not a number", "$abc\r\n"],
+      ["a length with extra characters", "$5x\r\nhello\r\n"],
+      ["a negative length other than -1", "$-2\r\n"],
+      ["a bulk string not followed by \\r\\n", "$3\r\nabcXY"],
+      ["a nested array", "*1\r\n*0\r\n"],
+      ["an integer that is not one", ":1.5\r\n"],
+    ];
+    for (const [name, wire] of bad) {
+      it(`rejects ${name}`, () => {
+        expect(() => decodeAll([b(wire)])).toThrow(ProtocolError);
+      });
+    }
+
+    it("rejects a bulk string longer than the limit, before receiving it", () => {
+      const decoder = new RespDecoder({ maxBulkLength: 10 });
+      decoder.push(b("$11\r\n"));
+      expect(() => decoder.next()).toThrow(/too long/);
+    });
+
+    it("rejects an array with too many items", () => {
+      const decoder = new RespDecoder({ maxArrayLength: 2 });
+      decoder.push(b("*3\r\n"));
+      expect(() => decoder.next()).toThrow(/too long/);
+    });
+
+    it("rejects a line that never ends, instead of buffering forever", () => {
+      const decoder = new RespDecoder();
+      decoder.push(b("+" + "a".repeat(65 * 1024)));
+      expect(() => decoder.next()).toThrow(/line too long/);
+    });
+  });
+});
+
+describe("encode", () => {
+  it("writes each kind of value", () => {
+    expect(encode({ kind: "simple", value: "OK" }).toString()).toBe("+OK\r\n");
+    expect(encode({ kind: "error", message: "ERR x" }).toString()).toBe("-ERR x\r\n");
+    expect(encode({ kind: "integer", value: 3 }).toString()).toBe(":3\r\n");
+    expect(encode({ kind: "bulk", value: b("hi") }).toString()).toBe("$2\r\nhi\r\n");
+    expect(encode({ kind: "bulk", value: null }).toString()).toBe("$-1\r\n");
+  });
+
+  it("encodes a command as an array of bulk strings", () => {
+    expect(encodeCommand(["GET", "k"]).toString()).toBe("*2\r\n$3\r\nGET\r\n$1\r\nk\r\n");
+  });
+
+  it("never lets a line break end an error early", () => {
+    expect(encode({ kind: "error", message: "ERR a\r\nb" }).toString()).toBe("-ERR a  b\r\n");
+  });
+
+  it("round-trips through the decoder", () => {
+    const values: RespValue[] = [
+      { kind: "simple", value: "PONG" },
+      { kind: "error", message: "INVALID_KEY key is empty" },
+      { kind: "integer", value: -1 },
+      bulk("x\r\ny"),
+      bulk(null),
+      { kind: "array", items: [bulk("a"), { kind: "integer", value: 1 }, bulk(null)] },
+    ];
+    expect(decodeAll(values.map(encode))).toEqual(values);
+  });
+});
+```
+
+**Notes:** the split test is the important one. A stream of three values (one containing `\r\n`)
+is cut at **every** position, and fed in two chunks; and once more one byte at a time. Every
+"incomplete" path in the decoder runs. `vi.spyOn(Buffer, "concat")` counts the joins without
+changing them.
+
+```ts
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { type Socket, connect } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { RespDecoder, type RespValue } from "@kvdb/protocol";
+
+export async function makeTempDir(): Promise<string> {
+  return mkdtemp(path.join(os.tmpdir(), "kvdb-server-test-"));
+}
+
+export async function removeDir(dir: string): Promise<void> {
+  await rm(dir, { recursive: true, force: true });
+}
+
+/** A plain TCP connection: the test writes exact bytes and reads decoded replies. */
+export interface RawConnection {
+  socket: Socket;
+  /** Every reply received so far, in order. */
+  replies: RespValue[];
+  /** Resolves when the server has closed the connection. */
+  closed: Promise<void>;
+  /** Waits until at least `count` replies have arrived; fails if the connection closes first. */
+  waitForReplies(count: number): Promise<RespValue[]>;
+}
+
+export async function connectRaw(port: number): Promise<RawConnection> {
+  const socket = connect({ host: "127.0.0.1", port });
+  await once(socket, "connect");
+  const decoder = new RespDecoder({ maxBulkLength: 64 * 1024 * 1024 });
+  const replies: RespValue[] = [];
+  let isClosed = false;
+  const closed = new Promise<void>((resolve) =>
+    socket.once("close", () => {
+      isClosed = true;
+      resolve();
+    }),
+  );
+  socket.on("data", (chunk: Buffer) => {
+    decoder.push(chunk);
+    for (let value = decoder.next(); value !== undefined; value = decoder.next()) {
+      replies.push(value);
+    }
+  });
+
+  return {
+    socket,
+    replies,
+    closed,
+    async waitForReplies(count) {
+      while (replies.length < count) {
+        if (isClosed) throw new Error(`connection closed after ${replies.length} replies`);
+        await Promise.race([once(socket, "data"), closed]);
+      }
+      return replies.slice(0, count);
+    },
+  };
+}
+
+export const ok: RespValue = { kind: "simple", value: "OK" };
+export const bulk = (s: string | null): RespValue => ({
+  kind: "bulk",
+  value: s === null ? null : Buffer.from(s),
+});
+
+/** Waits until `condition()` is true, checking every few milliseconds. */
+export async function waitUntil(condition: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for a condition");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+```
+
+`connectRaw` is a client with no protocol logic: the test writes **exact bytes** (half a command,
+two commands in one write, garbage) and inspects the decoded replies.
+
+```ts
+import { KVClient, ServerError } from "@kvdb/client";
+import { KV, type KVOptions, MAX_VALUE_SIZE } from "@kvdb/engine";
+import { encodeCommand } from "@kvdb/protocol";
+import { afterEach, describe, expect, it } from "vitest";
+import { KVServer, type ServerOptions } from "../src/index.js";
+import { bulk, connectRaw, makeTempDir, ok, removeDir, waitUntil } from "./helpers.js";
+
+describe("KVServer", () => {
+  let dir: string | undefined;
+  let db: KV | undefined;
+  let server: KVServer | undefined;
+  const clients: KVClient[] = [];
+
+  async function start(options: ServerOptions = {}, dbOptions: KVOptions = { sync: "none" }) {
+    dir = await makeTempDir();
+    db = await KV.open(dir, dbOptions);
+    server = await KVServer.start(db, { port: 0, ...options });
+    return { db, server, port: server.port };
+  }
+
+  async function client(): Promise<KVClient> {
+    const c = await KVClient.connect({ port: server!.port });
+    clients.push(c);
+    return c;
+  }
+
+  afterEach(async () => {
+    await Promise.allSettled(clients.splice(0).map((c) => c.close()));
+    await server?.close();
+    await db?.close();
+    if (dir) await removeDir(dir);
+    server = db = dir = undefined;
+  });
+
+  describe("commands", () => {
+    it("answers PING", async () => {
+      await start();
+      const c = await client();
+      expect(await c.ping()).toBe("PONG");
+      expect(await c.command("PING", "hello")).toEqual(bulk("hello"));
+    });
+
+    it("sets and gets values", async () => {
+      await start();
+      const c = await client();
+      await c.set("name", "kvdb");
+      expect(await c.get("name")).toEqual(Buffer.from("kvdb"));
+      expect(await c.get("missing")).toBeUndefined();
+    });
+
+    it("keeps keys and values binary-safe", async () => {
+      await start();
+      const c = await client();
+      const key = Buffer.from([0, 13, 10, 255]);
+      const value = Buffer.from("line 1\r\nline 2\r\n$5\r\n");
+      await c.set(key, value);
+      expect(await c.get(key)).toEqual(value);
+    });
+
+    it("counts deleted and existing keys", async () => {
+      await start();
+      const c = await client();
+      await c.set("a", "1");
+      await c.set("b", "2");
+      expect(await c.exists("a", "b", "nope", "a")).toBe(3);
+      expect(await c.delete("a", "nope", "a")).toBe(1);
+      expect(await c.exists("a", "b")).toBe(1);
+    });
+
+    it("returns stats and runs compaction", async () => {
+      await start();
+      const c = await client();
+      await c.set("a", "1");
+      expect(await c.stats()).toMatchObject({ keys: 1, totalBytes: 13 });
+      expect(await c.compact()).toEqual({ segmentsCompacted: 0, bytesBefore: 0, bytesAfter: 0 });
+    });
+
+    it("accepts command names in any case", async () => {
+      await start();
+      const c = await client();
+      expect(await c.command("set", "k", "v")).toEqual(ok);
+      expect(await c.command("gEt", "k")).toEqual(bulk("v"));
+    });
+
+    it("answers bad commands with an error, and stays usable", async () => {
+      await start();
+      const c = await client();
+      await expect(c.command("FLY")).rejects.toThrow("ERR unknown command 'FLY'");
+      await expect(c.command("GET")).rejects.toThrow("ERR wrong number of arguments for 'GET'");
+      await expect(c.command("GET", "a", "b")).rejects.toThrow(/wrong number/);
+      expect(await c.ping()).toBe("PONG");
+    });
+
+    it("passes engine errors on with their code", async () => {
+      await start();
+      const c = await client();
+      const error = await c.set("", "v").catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ServerError);
+      expect((error as ServerError).code).toBe("INVALID_KEY");
+      await expect(c.set("k".repeat(1025), "v")).rejects.toThrow(/^INVALID_KEY/);
+      expect(await c.ping()).toBe("PONG");
+    });
+
+    it("accepts a value of the maximum size, and closes on a bigger one", async () => {
+      await start();
+      const c = await client();
+      await c.set("big", Buffer.alloc(MAX_VALUE_SIZE, 1));
+      expect((await c.get("big"))?.length).toBe(MAX_VALUE_SIZE);
+
+      // One byte too many is a protocol error: the server can't skip it, so it closes.
+      await expect(c.set("big", Buffer.alloc(MAX_VALUE_SIZE + 1))).rejects.toThrow(
+        /protocol error/,
+      );
+      await expect(c.ping()).rejects.toThrow(/connection closed/);
+    });
+
+    it("writes to the database, so data outlives the server", async () => {
+      const { port } = await start();
+      const c = await KVClient.connect({ port });
+      await c.set("kept", "yes");
+      await c.close();
+      await server!.close();
+      await db!.close();
+
+      db = await KV.open(dir!);
+      expect(await db.get(Buffer.from("kept"))).toEqual(Buffer.from("yes"));
+    });
+  });
+
+  describe("the byte stream", () => {
+    it("handles a command that arrives in two pieces", async () => {
+      const { port } = await start();
+      const raw = await connectRaw(port);
+      const wire = encodeCommand(["SET", "k", "hello"]);
+      raw.socket.write(wire.subarray(0, 9));
+      await new Promise((resolve) => setTimeout(resolve, 50)); // a separate TCP packet
+      expect(raw.replies).toEqual([]);
+      raw.socket.write(wire.subarray(9));
+      expect(await raw.waitForReplies(1)).toEqual([ok]);
+    });
+
+    it("answers pipelined commands in order", async () => {
+      const { port } = await start();
+      const raw = await connectRaw(port);
+      const commands = [];
+      for (let i = 0; i < 100; i++) commands.push(encodeCommand(["SET", `k${i}`, `v${i}`]));
+      for (let i = 0; i < 100; i++) commands.push(encodeCommand(["GET", `k${i}`]));
+      raw.socket.write(Buffer.concat(commands)); // all 200 in one write
+
+      const replies = await raw.waitForReplies(200);
+      for (let i = 0; i < 100; i++) expect(replies[i]).toEqual(ok);
+      for (let i = 0; i < 100; i++) expect(replies[100 + i]).toEqual(bulk(`v${i}`));
+    });
+
+    it("runs a connection's commands one at a time: a GET sees the SET before it", async () => {
+      // fsync on every write: the SET is slow, and a GET started at the same time would
+      // read the index before the SET had updated it.
+      const { port } = await start({}, { sync: "always" });
+      const raw = await connectRaw(port);
+      raw.socket.write(
+        Buffer.concat([encodeCommand(["SET", "k", "new"]), encodeCommand(["GET", "k"])]),
+      );
+      expect(await raw.waitForReplies(2)).toEqual([ok, bulk("new")]);
+    });
+
+    it("still answers everything when the client stops sending (half-close)", async () => {
+      const { port } = await start();
+      const raw = await connectRaw(port);
+      const commands = Array.from({ length: 50 }, (_, i) => encodeCommand(["SET", `k${i}`, "v"]));
+      raw.socket.end(Buffer.concat(commands)); // send, then close our sending side at once
+      await raw.closed;
+      expect(raw.replies).toHaveLength(50);
+    });
+
+    it("answers what came before a protocol error, then closes", async () => {
+      const { port } = await start();
+      const raw = await connectRaw(port);
+      raw.socket.write(Buffer.concat([encodeCommand(["PING"]), Buffer.from("hello\r\n")]));
+      await raw.closed;
+      expect(raw.replies[0]).toEqual({ kind: "simple", value: "PONG" });
+      expect(raw.replies[1]).toMatchObject({
+        kind: "error",
+        message: expect.stringMatching(/^ERR protocol error/),
+      });
+      expect(raw.replies).toHaveLength(2);
+    });
+
+    it("treats a request that is not an array of bulk strings as a protocol error", async () => {
+      const { port } = await start();
+      const raw = await connectRaw(port);
+      raw.socket.write("+PING\r\n");
+      await raw.closed;
+      expect(raw.replies).toEqual([
+        {
+          kind: "error",
+          message: "ERR protocol error: a request must be an array of bulk strings",
+        },
+      ]);
+    });
+
+    it("closes after QUIT, without running the commands sent after it", async () => {
+      const { port, db } = await start();
+      const raw = await connectRaw(port);
+      raw.socket.write(
+        Buffer.concat([encodeCommand(["QUIT"]), encodeCommand(["SET", "after", "quit"])]),
+      );
+      await raw.closed;
+      expect(raw.replies).toEqual([ok]);
+      expect(await db.get(Buffer.from("after"))).toBeUndefined();
+    });
+  });
+
+  describe("backpressure", () => {
+    it("stops reading from a client that doesn't read its replies", async () => {
+      const { port, db, server } = await start();
+      await db.set(Buffer.from("big"), Buffer.alloc(32 * 1024, 1));
+      const raw = await connectRaw(port);
+      raw.socket.pause(); // a client that never reads
+
+      const total = 2000; // 2,000 replies of 32 KiB: 64 MiB if the server buffered them all
+      raw.socket.write(
+        Buffer.concat(Array.from({ length: total }, () => encodeCommand(["GET", "big"]))),
+      );
+
+      // Wait until the server has made no progress for 100 ms.
+      let last = -1;
+      let still = 0;
+      await waitUntil(() => {
+        const done = server.connections()[0]?.commands ?? 0;
+        still = done === last && done > 0 ? still + 1 : 0;
+        last = done;
+        return still >= 20;
+      });
+      const info = server.connections()[0]!;
+      expect(info.paused).toBe(true);
+      expect(info.commands).toBeLessThan(total);
+      // The point of it all: the server holds at most about one reply, not megabytes.
+      expect(info.bufferedBytes).toBeLessThan(256 * 1024);
+
+      raw.socket.resume(); // the client reads again: everything arrives
+      expect(await raw.waitForReplies(total)).toHaveLength(total);
+    }, 30_000);
+
+    it("never has more than maxPendingPerConnection commands waiting", async () => {
+      const { port, server } = await start({ maxPendingPerConnection: 3 }, { sync: "always" });
+      const raw = await connectRaw(port);
+      let maxSeen = 0;
+      const timer = setInterval(() => {
+        maxSeen = Math.max(maxSeen, server.connections()[0]?.pending ?? 0);
+      }, 1);
+      try {
+        raw.socket.write(
+          Buffer.concat(Array.from({ length: 50 }, (_, i) => encodeCommand(["SET", `k${i}`, "v"]))),
+        );
+        await raw.waitForReplies(50);
+      } finally {
+        clearInterval(timer);
+      }
+      expect(maxSeen).toBeGreaterThan(0);
+      expect(maxSeen).toBeLessThanOrEqual(3);
+    });
+  });
+
+  describe("close()", () => {
+    it("finishes the commands already received before closing", async () => {
+      const { port, db, server } = await start({}, { sync: "always" });
+      const raw = await connectRaw(port);
+      raw.socket.write(
+        Buffer.concat(Array.from({ length: 20 }, (_, i) => encodeCommand(["SET", `k${i}`, "v"]))),
+      );
+      await waitUntil(() => (server.connections()[0]?.pending ?? 0) > 0);
+      await server.close();
+
+      await raw.closed;
+      expect(raw.replies).toHaveLength(20);
+      for (let i = 0; i < 20; i++)
+        expect(await db.get(Buffer.from(`k${i}`))).toEqual(Buffer.from("v"));
+    });
+
+    it("refuses new connections afterwards", async () => {
+      const { port, server } = await start();
+      await server.close();
+      await expect(KVClient.connect({ port })).rejects.toThrow(/ECONNREFUSED/);
+    });
+  });
+});
+```
+
+**Notes on the server tests**
+
+- `port: 0` lets the OS pick a free port, so test files can run in parallel.
+- "a GET sees the SET before it" uses `sync: "always"`, so the `SET` is slow (fsync), which makes
+  the bug it guards against happen on every run.
+- The backpressure test pauses the raw client's socket, sends 2,000 `GET`s of 32 KiB (64 MiB of
+  replies), waits until the server has made **no progress for 100 ms**, and checks the server is
+  paused, did not run everything, and holds under 256 KiB of unsent replies. Then the client reads
+  again and all 2,000 replies arrive.
+- The pending-limit test samples `connections()` every millisecond while 50 slow `SET`s run with
+  a limit of 3.
+
+```ts
+import { once } from "node:events";
+import { type AddressInfo, type Server, type Socket, createServer } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import { ConnectionError, KVClient, ServerError } from "../src/index.js";
+
+/**
+ * A fake server: `onData` decides what to send back. Testing the client against it, not the
+ * real server, checks the client on its own, including replies a real server would never send.
+ */
+async function fakeServer(onData: (socket: Socket, data: Buffer) => void): Promise<Server> {
+  const server = createServer((socket) => {
+    socket.on("data", (data: Buffer) => onData(socket, data));
+    socket.on("error", () => undefined);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+}
+
+const portOf = (server: Server): number => (server.address() as AddressInfo).port;
+
+describe("KVClient", () => {
+  let server: Server | undefined;
+  let client: KVClient | undefined;
+
+  afterEach(async () => {
+    await client?.close().catch(() => undefined);
+    server?.close();
+    client = server = undefined;
+  });
+
+  it("fails to connect when nothing is listening", async () => {
+    server = await fakeServer(() => undefined);
+    const port = portOf(server);
+    await new Promise((resolve) => server!.close(resolve));
+    server = undefined;
+    await expect(KVClient.connect({ port })).rejects.toThrow(/ECONNREFUSED/);
+  });
+
+  it("matches pipelined replies to commands in order", async () => {
+    server = await fakeServer((socket) => socket.write("$1\r\na\r\n$1\r\nb\r\n$-1\r\n"));
+    client = await KVClient.connect({ port: portOf(server) });
+    // Sent together; the fake server answers all three at once, after the first chunk.
+    const [a, b, c] = await Promise.all([client.get("1"), client.get("2"), client.get("3")]);
+    expect([a?.toString(), b?.toString(), c]).toEqual(["a", "b", undefined]);
+  });
+
+  it("puts a reply back together when it arrives in pieces", async () => {
+    server = await fakeServer((socket) => {
+      socket.write("$11\r\nhello");
+      setTimeout(() => socket.write(" world\r\n"), 20);
+    });
+    client = await KVClient.connect({ port: portOf(server) });
+    expect((await client.get("k"))?.toString()).toBe("hello world");
+  });
+
+  it("rejects an error reply with a ServerError that has the code", async () => {
+    server = await fakeServer((socket) => socket.write("-INVALID_KEY key is empty\r\n"));
+    client = await KVClient.connect({ port: portOf(server) });
+    const error = await client.get("").catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: "INVALID_KEY", message: "INVALID_KEY key is empty" });
+  });
+
+  it("fails every waiting command when the server closes the connection", async () => {
+    server = await fakeServer((socket) => socket.destroy());
+    client = await KVClient.connect({ port: portOf(server) });
+    const results = await Promise.allSettled([client.get("a"), client.get("b")]);
+    for (const result of results) {
+      expect(result.status).toBe("rejected");
+      expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ConnectionError);
+    }
+    await expect(client.ping()).rejects.toThrow(ConnectionError); // and every later one
+  });
+
+  it("gives up on a server that sends garbage", async () => {
+    server = await fakeServer((socket) => socket.write("garbage\r\n"));
+    client = await KVClient.connect({ port: portOf(server) });
+    await expect(client.ping()).rejects.toThrow(/bad reply from server/);
+  });
+
+  it("rejects a reply of the wrong kind", async () => {
+    server = await fakeServer((socket) => socket.write(":1\r\n"));
+    client = await KVClient.connect({ port: portOf(server) });
+    await expect(client.get("k")).rejects.toThrow(/unexpected integer reply/);
+  });
+});
+```
+
+The client is tested against a **fake server** that sends whatever the test wants, including
+replies a correct server never sends (garbage, an integer for a `GET`). The real server's tests
+already cover the happy path from the other side.
+
+## What building it taught us
+
+**1. "Start commands in order" is not the same as "run them in order".** The first design
+started each command as soon as it arrived and only sent the **replies** in order. But the
+engine's `get()` doesn't wait for queued writes. With `SET k new` and `GET k` sent together, the
+`GET` read the index while the `SET` was still waiting for `fsync`, and returned the old value.
+A connection now runs its commands **one at a time**. Different connections still run
+concurrently, so throughput across clients is unaffected.
+
+**2. Pausing the socket is not enough backpressure.** The first version paused reading when
+`write()` returned `false`. The backpressure test failed: all 2,000 `GET`s had arrived in **one
+chunk** before the pause, and every one of them still ran, buffering 64 MiB of replies. Pausing
+stops **new bytes**, not work already received. Fix: the command queue waits for `"drain"` before
+running the next command.
+
+**3. A test that checks "has it stopped?" once can be fooled.** The first backpressure test
+decided the server had stalled when one 5 ms poll showed no progress. With the fix above removed,
+it sometimes still passed. It now requires 100 ms of no progress **and** checks the number that
+matters: unsent reply bytes (`bufferedBytes`, now part of `ConnectionInfo`). The drain mutation
+now fails 3 runs out of 3.
+
+**4. Tool configuration has traps too.** Vitest ignored `resolve.conditions` (browser code only);
+tests run under `ssr.resolve.conditions`. And `@types/node`'s generic `Buffer` needed an
+explicit `Buffer[]` type in `encode.ts`.
+
+**Checked by breaking the code on purpose:**
+
+| Deliberate bug                                      | Caught by                                               |
+| --------------------------------------------------- | ------------------------------------------------------- |
+| Start each command at once (replies still in order) | GET sees the SET before it; pipelined commands in order |
+| Don't wait for `"drain"` before the next command    | Backpressure (3 runs out of 3)                          |
+| No limit on pending commands                        | Never more than `maxPendingPerConnection`               |
+| `allowHalfOpen: false`                              | Still answers everything after a half-close             |
+| Run commands queued after QUIT                      | Closes after QUIT without running what follows          |
+| Send the protocol-error reply at once               | Answers what came before a protocol error               |
+| Decoder parses on every chunk (no `#needed`)        | Joins a large value once                                |
+
+**Results** in the reference build: `pnpm check` green, **143 tests** in 11 files; `pnpm build`
+compiles all four packages; and the real program was started and used:
+
+```
+$ node packages/server/dist/main.js --dir ./data
+kvdb listening on 127.0.0.1:7379, data in ...\data
+
+PING -> PONG
+GET hello -> world
+EXISTS -> 1
+STATS -> {"keys":1,"totalBytes":21,"liveBytes":21,"segments":[{"id":1,...,"active":true}]}
+```
+
+**Try it yourself:** `pnpm build`, then `node packages/server/dist/main.js --dir ./data`. With
+`redis-cli` installed: `redis-cli -p 7379 SET hello world`, `redis-cli -p 7379 GET hello`.
+
+## Code review: round 1 (my version)
+
+From this stage on, the approach changed: **build the whole project first, then study it** from
+this journal. Typing code and studying it at the same time was too slow, so the Stage 5 files were
+copy-pasted from the walkthrough rather than typed.
+
+Result: 143 / 143 tests passed and typecheck and lint were clean, but `format:check` failed.
+
+| #   | Problem                                                                 | Fix                         |
+| --- | ----------------------------------------------------------------------- | --------------------------- |
+| 1   | All 11 files had Windows line endings (CRLF)                            | `pnpm format`               |
+| 2   | No newline at the end of any file                                       | `pnpm format`               |
+| 3   | `types.ts` lost its three doc comments, and its spacing and indentation | Restored from the reference |
+
+Apart from that, all 11 files were the reference code exactly.
+
+**A flaky old test, found along the way.** The Stage 2 test "keeps 1000 keys" failed in 2 of 5
+full runs, at 5.07 and 5.17 seconds: just over Vitest's default 5-second limit. On its own it takes
+about 0.4 seconds. It only slowed down because the four packages' tests now run **in parallel**,
+and the server's backpressure and fsync tests compete with its 2,000 file operations for the CPU
+and disk. Not a bug: the test got a 30-second limit, with a comment explaining why. `pnpm check`
+then passed 3 runs in a row.
+
+**Tip:** in VS Code, set **Files: Eol** to `\n` (Settings → search "eol"). New files are then
+created with LF line endings, and this problem doesn't come back.
+
+## Questions and answers
+
+**Q5.1 — (Answered)** _"A client sends two commands, and your server's `data` event receives 1½
+commands. What does your server do, and how did you test it?"_
+
+_Model answer (written by the mentor: rephrase it in your own words before an interview):_
+
+**It runs the first command and keeps the half for later.** TCP is a byte stream: a `data` event
+is just "some bytes arrived", with no relation to where messages begin or end. So the server never
+treats a chunk as a command. Each connection has a **decoder** that keeps the bytes it hasn't used
+yet:
+
+1. The chunk is appended to the decoder's buffer.
+2. The decoder parses one complete command from the front: `*2\r\n$3\r\nGET\r\n$1\r\nk\r\n`.
+   The lengths in the message (`*2`, `$3`) say exactly where it ends.
+3. It tries again. The second command is incomplete, so the parser answers **"need more bytes"**:
+   not an error, just `undefined`. The half stays buffered.
+4. When the next `data` event brings the rest, parsing starts again from the beginning of that
+   command and succeeds.
+
+Two details make this efficient and safe:
+
+- "Need more" comes with **how many** bytes are needed. For a 1 MiB value, once the length line
+  `$1048576` has arrived, the decoder doesn't look again until all of it is there. Without that,
+  re-parsing after every chunk would be O(n²).
+- **Limits are checked as soon as a length arrives**: a client announcing a 4 GB value is rejected
+  after a few bytes, instead of the server trying to buffer it.
+
+**How it was tested:** the decoder is a pure function of bytes, with no network, so it can be
+tested exhaustively. A stream of three messages (one containing `\r\n` inside a value) is cut at
+**every possible position** and fed in two chunks, and once more one byte at a time; the result
+must always be the same three messages. A spy on `Buffer.concat` proves a large value is joined
+once. On the server side, a test writes half a command, waits 50 ms so it arrives as a separate
+packet, checks there's no reply yet, then writes the rest.
+
+**In an interview, add:** this is **framing**, and every protocol over TCP needs it: HTTP/1 uses
+`Content-Length` or chunked encoding, HTTP/2 and Kafka use length-prefixed frames.
+
+**Q5.2 — (Answered)** _"A client pipelines a slow `SET` (waiting for fsync) followed by a fast `GET`
+of a different key. In what order do the replies go out, and why?"_
+
+_Model answer (written by the mentor: rephrase it in your own words before an interview):_
+
+**`SET`'s reply first, then `GET`'s: always in request order.** RESP has no request ids. The
+client matches replies to commands only by **order**: the first reply belongs to the first command
+still waiting. If the `GET`'s reply went out first, the client would hand the value to the `SET`
+and `OK` to the `GET`. Every reply after that would be shifted too.
+
+**How our server guarantees it:** each connection runs its commands **one at a time**. The `GET`
+doesn't start until the `SET` has finished and its reply has been written. So the order is right by
+construction.
+
+**Why not run the `GET` early and just hold its reply back?** That was the first design, and it
+has a real bug: correct order of replies, wrong **results**. The engine's `get()` doesn't wait for
+writes in the queue. With `SET k new` + `GET k` (the **same** key) pipelined, a `GET` started
+while the `SET` was waiting for `fsync` read the index before the update and returned the old
+value. A test ("a GET sees the SET before it") now proves the fix, and fails if commands run early.
+
+**The cost, and why it's fine:** one connection can't overlap its own commands. But different
+connections still run concurrently, and pipelining still saves the network round trips, which is
+where its benefit comes from. Redis makes the same choice: one connection's commands run in order.
+
+**In an interview, add:** HTTP/1.1 pipelining had the same "replies in order" rule, and a slow
+response blocked all the responses behind it (**head-of-line blocking**). HTTP/2 fixed it by giving
+every request a stream id, so responses can come back in any order. That's the trade: request ids
+allow out-of-order replies, at the cost of a more complex protocol.
+
+**Q5.3 — (Answered)** _"A client sends millions of commands but never reads the replies. What
+happens to your server's memory, and what stops it?"_
+
+_Model answer (written by the mentor: rephrase it in your own words before an interview):_
+
+**Without protection, memory grows until the server dies.** `socket.write()` never blocks: if the
+client doesn't read, the OS's buffers fill up, and then Node keeps every further reply **in the
+server's memory**. Meanwhile the commands keep arriving and being decoded. One slow or malicious
+client can take down a server that all the other clients depend on.
+
+**What stops it: backpressure, in three layers.**
+
+1. **Stop starting commands.** When `write()` returns `false` (Node's buffer is over its limit),
+   the connection's command queue waits for the `"drain"` event before running the next command.
+   So at most about one reply sits in memory.
+2. **Stop reading.** The socket is paused (`socket.pause()`) while replies are backed up, or while
+   1,000 commands are waiting. Node stops reading from the OS, the OS's receive buffer fills, and
+   **TCP flow control** tells the client to stop sending. The client's own `write()` calls now
+   back up: the pressure has been pushed back to where it came from.
+3. **Bound everything else.** A single value is at most 1 MiB and a command at most 1,024
+   arguments; a header line at most 64 KiB. All checked before buffering.
+
+When the client starts reading again, `"drain"` fires, the queue continues, and the socket is
+resumed.
+
+**What I learned testing it:** layer 2 alone isn't enough. The test sends 2,000 `GET`s of a 32 KiB
+value and doesn't read. The first version only paused the socket, and the test failed: all 2,000
+commands had arrived in **one chunk** before the pause, so all of them ran and 64 MiB of replies
+piled up. Pausing stops **new bytes**, not work already received. Layer 1 fixed it. The test now
+checks that the server stalls with under 256 KiB of unsent replies, then resumes the client and
+expects all 2,000 replies.
+
+**In an interview, add:** this is the same idea as Node streams' `highWaterMark` and
+`pipe()`, and as TCP's receive window. Every layer passes "slow down" back to the layer before
+it, instead of buffering without limit. Production servers add per-client output limits too:
+Redis disconnects a client whose output buffer passes a set size.
