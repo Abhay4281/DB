@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { type AddressInfo, type Server, type Socket, createServer } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConnectionError, KVClient, ServerError } from "../src/index.js";
 
 /**
@@ -71,6 +71,17 @@ describe("KVClient", () => {
       expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ConnectionError);
     }
     await expect(client.ping()).rejects.toThrow(ConnectionError); // and every later one
+  });
+
+  it("reports isOpen false once the server has closed the connection", async () => {
+    let serverSide: Socket | undefined;
+    server = await fakeServer(() => undefined);
+    server.on("connection", (socket: Socket) => (serverSide = socket));
+    client = await KVClient.connect({ port: portOf(server) });
+    expect(client.isOpen).toBe(true);
+    await vi.waitUntil(() => serverSide !== undefined);
+    serverSide!.destroy();
+    await vi.waitUntil(() => !client!.isOpen); // noticed without sending anything
   });
 
   it("gives up on a server that sends garbage", async () => {

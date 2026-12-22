@@ -70,6 +70,14 @@ export class KVClient {
     });
   }
 
+  /**
+   * False once the connection has failed or closed: every command will then fail with
+   * ConnectionError, and the caller needs a new client.
+   */
+  get isOpen(): boolean {
+    return this.#failure === undefined;
+  }
+
   /** Sends any command. Resolves with the reply; an error reply rejects with ServerError. */
   command(...args: Key[]): Promise<RespValue> {
     if (this.#failure) return Promise.reject(this.#failure);

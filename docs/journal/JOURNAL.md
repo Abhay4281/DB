@@ -23,7 +23,7 @@ each stage together with their answers.
 | 3     | Crash recovery             | **Done**    |
 | 4     | Segments and compaction    | **Done**    |
 | 5     | TCP server and protocol    | **Done**    |
-| 6     | CLI                        | Not started |
+| 6     | CLI                        | **Done**    |
 | 7     | Metrics and benchmarks     | Not started |
 | 8     | Dashboard                  | Not started |
 | 9     | Docker and CI hardening    | Not started |
@@ -6725,3 +6725,1706 @@ expects all 2,000 replies.
 `pipe()`, and as TCP's receive window. Every layer passes "slow down" back to the layer before
 it, instead of buffering without limit. Production servers add per-client output limits too:
 Redis disconnects a client whose output buffer passes a set size.
+
+# 9. Stage 6 — CLI
+
+**Status:** Done (22 Dec 2026). 194 / 194 tests, `pnpm check` green. Questions answered with model
+answers.
+
+## Goal
+
+A command-line program, `kvdb-cli`, to talk to the server by hand, like `redis-cli` or `psql`: type
+`SET name kvdb`, see `OK`. It's the first real **user** of `@kvdb/client`, and the tool for
+trying the database out, demoing it, and scripting it.
+
+## Concepts
+
+### 1. Three ways a CLI is used
+
+| Mode            | Example                        | What matters                                                    |
+| --------------- | ------------------------------ | --------------------------------------------------------------- |
+| **Interactive** | `kvdb-cli`, then type commands | A prompt, line editing, history, readable output                |
+| **One-shot**    | `kvdb-cli GET name`            | Run one command from the arguments, print, exit                 |
+| **Piped**       | `cat commands.txt \| kvdb-cli` | No prompt; plain output; a meaningful **exit code** for scripts |
+
+A program can tell the first and third apart with `process.stdin.isTTY`: `true` when a person is
+typing at a terminal, `undefined` when input comes from a file or a pipe.
+
+### 2. The REPL
+
+**R**ead a line, **E**valuate it, **P**rint the result, **L**oop. Node's built-in `node:readline`
+provides the hard parts: line editing (arrow keys, Home/End), history (up arrow), Ctrl+C and Ctrl+D
+handling, and tab completion.
+
+### 3. Turning a typed line into arguments (tokenizing)
+
+`SET greeting hello world` is four words, but the user probably meant a value with a space. Shells
+solve this with **quoting**, and `redis-cli` copies the shell's rules:
+
+- `SET greeting "hello world"`: double quotes group words, and allow escapes: `\n`, `\t`, `\"`,
+  `\\`, and `\xNN` for any byte (so binary values can be typed: `"\x00\xff"`).
+- `'single quotes'`: everything literal, no escapes.
+- An unterminated quote is an error, not a guess.
+
+The tokenizer is a small **state machine**: "outside a word", "in a bare word", "in double
+quotes", "after a backslash". It is pure (string in, arguments out), so it can be tested
+exhaustively without a server.
+
+### 4. Showing replies
+
+The reply's **kind** should be visible, otherwise a missing key and an empty string, or the number
+`1` and the string `"1"`, look the same. `redis-cli`'s style:
+
+| Reply                   | Shown as                |
+| ----------------------- | ----------------------- |
+| Simple string `OK`      | `OK`                    |
+| Bulk string `hello`     | `"hello"`               |
+| Null bulk (missing key) | `(nil)`                 |
+| Integer `3`             | `(integer) 3`           |
+| Error                   | `(error) INVALID_KEY …` |
+
+Values are **bytes**, not text: a value may be invalid UTF-8, or contain control characters that
+would mess up the terminal (an escape sequence can change colours or move the cursor). So bytes
+outside printable ASCII are shown escaped, `"\xff\x00"`, which is exactly the syntax the tokenizer
+accepts back. What you see can be pasted as input.
+
+### 5. Exit codes
+
+Scripts check `$?` (the exit code): `0` means success, anything else failure. A CLI should exit
+non-zero when it can't connect, or when a one-shot command gets an error reply, so
+`kvdb-cli SET k v && echo done` behaves correctly.
+
+### 6. When the connection drops
+
+If the server restarts while the CLI is open, the next command fails. Options: exit, or **reconnect**
+on the next command. `redis-cli` reconnects, and prints `not connected>` meanwhile. Reconnecting is
+friendlier, but a command that was **in flight** when the connection dropped may or may not have run
+(the `ConnectionError` from Stage 5): the CLI must say so, not silently retry it.
+
+### 7. Testing a CLI
+
+Keep the logic pure and the I/O thin: the **tokenizer** and the **formatter** are plain functions
+with unit tests. The program itself is tested end to end against a real server, feeding it input
+and checking its output and exit code. One way is to **spawn** it as a child process (the
+technique of Stage 3's crash test). We chose a faster one: the program takes its streams as
+parameters, so a test runs it in-process with fake stdin and stdout (see `cli.ts` below).
+
+## Decisions made
+
+Decided 22 Dec 2026, recorded in full in ADR-0009.
+
+| #   | Question  | Decision                                                                                                    |
+| --- | --------- | ----------------------------------------------------------------------------------------------------------- |
+| 1   | Input     | Shell-style quoting: `"…"` with escapes (`\n \r \t \" \\ \xHH`), `'…'` literal; unclosed quote = error      |
+| 2   | Output    | Labelled at a terminal (`"v"`, `(nil)`, `(integer) 3`, `(error) …`), bytes escaped; bare with `--raw`/pipes |
+| 3   | Modes     | One-shot (arguments), interactive REPL (terminal), pipe (stdin); exit codes 0 / 1 / 2                       |
+| 4   | Reconnect | The REPL reconnects on the next command; scripts stop; a command in flight is never resent                  |
+
+**What it looks like:**
+
+```
+$ kvdb-cli
+127.0.0.1:7379> SET greeting "hello world"
+OK
+127.0.0.1:7379> GET greeting
+"hello world"
+127.0.0.1:7379> GET nothing
+(nil)
+127.0.0.1:7379> SET bin "\x00\xff"
+OK
+127.0.0.1:7379> GET bin
+"\x00\xff"
+127.0.0.1:7379> EXISTS greeting bin nothing
+(integer) 2
+127.0.0.1:7379> GET ""
+(error) INVALID_KEY key must be non empty
+127.0.0.1:7379> exit
+
+$ kvdb-cli GET greeting          # one-shot; output to a terminal → labelled
+"hello world"
+$ kvdb-cli GET greeting | cat    # output to a pipe → bare
+hello world
+$ printf 'SET a 1\nGET a\n' | kvdb-cli
+OK
+1
+```
+
+## Code walkthrough
+
+One new package, `packages/cli`, and one small addition to the client. All code was written by
+the mentor (the workflow since Stage 5: build first, study from this journal afterwards).
+
+| File                    | Purpose                                                           |
+| ----------------------- | ----------------------------------------------------------------- |
+| `client/src/client.ts`  | Gains `isOpen`: has the connection already failed?                |
+| `cli/package.json` etc. | The package, its `kvdb-cli` command, and its configs              |
+| `cli/src/tokenize.ts`   | A typed line → arguments (bytes): quotes and escapes              |
+| `cli/src/format.ts`     | A reply → text for people, or bare bytes for scripts              |
+| `cli/src/help.ts`       | The command list: `help` text and tab completion                  |
+| `cli/src/cli.ts`        | The program: options, the three modes, the connection, exit codes |
+| `cli/src/main.ts`       | The runnable entry point: real stdin/stdout, exit code            |
+| `cli/src/index.ts`      | Public exports                                                    |
+
+The layering is the lesson of Stage 6's concept 7: **the logic is pure, the I/O is thin.**
+`tokenize`, `quoteBytes`, `formatHuman`, `formatRaw`, `helpText`, `complete` and `parseCliArgs`
+are functions from values to values, tested with no server. `cli.ts` wires them to streams and a
+connection, and even it takes its streams as parameters, so the tests run the whole program
+in-process.
+
+### Change: `client/src/client.ts` gains `isOpen`
+
+Added just before `command()`:
+
+```ts
+  /**
+   * False once the connection has failed or closed: every command will then fail with
+   * ConnectionError, and the caller needs a new client.
+   */
+  get isOpen(): boolean {
+    return this.#failure === undefined;
+  }
+```
+
+**Why it's needed.** The REPL shows `not connected>` when the server has gone, and reconnects
+before the next command. For that it must know the connection is dead **before** sending
+anything. The client already knew: its socket's `"close"` listener calls `#fail`, which sets
+`#failure`, even when no command is waiting. `isOpen` just exposes that.
+
+**Why a getter, not a field.** `#failure` is the single source of truth. A separate `isOpen`
+boolean would have to be kept in step with it everywhere, and one forgotten update would be a
+bug; a getter can't disagree.
+
+Its test, in `client/test/client.test.ts`:
+
+```ts
+it("reports isOpen false once the server has closed the connection", async () => {
+  let serverSide: Socket | undefined;
+  server = await fakeServer(() => undefined);
+  server.on("connection", (socket: Socket) => (serverSide = socket));
+  client = await KVClient.connect({ port: portOf(server) });
+  expect(client.isOpen).toBe(true);
+  await vi.waitUntil(() => serverSide !== undefined);
+  serverSide!.destroy();
+  await vi.waitUntil(() => !client!.isOpen); // noticed without sending anything
+});
+```
+
+### Setup: the package
+
+```json
+{
+  "name": "@kvdb/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "kvdb-cli": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "@kvdb/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@kvdb/client": "workspace:*",
+    "@kvdb/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@kvdb/engine": "workspace:*",
+    "@kvdb/server": "workspace:*"
+  }
+}
+```
+
+- `bin`: installing the package makes a `kvdb-cli` command that runs `dist/main.js`.
+- **Dependencies:** only `@kvdb/client` (to talk to the server) and `@kvdb/protocol` (for the
+  `RespValue` type). The CLI never touches the engine. The engine and server are **dev**
+  dependencies: the tests start a real server.
+- `tsconfig.json`, `tsconfig.build.json` and `vitest.config.ts` are the same as the server's
+  (Stage 5, "packages that use each other's source"), with the project name `cli`.
+
+### File 1: `cli/src/tokenize.ts`
+
+```ts
+/** A typed line can't be split into arguments, e.g. a quote is never closed. */
+export class TokenizeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TokenizeError";
+  }
+}
+
+/** Escapes allowed inside double quotes, besides \xHH. */
+const ESCAPES: Readonly<Record<string, number>> = {
+  n: 0x0a,
+  r: 0x0d,
+  t: 0x09,
+  '"': 0x22,
+  "\\": 0x5c,
+};
+
+const isSpace = (ch: string): boolean => ch === " " || ch === "\t";
+const isHex = (ch: string | undefined): boolean => ch !== undefined && /^[0-9a-fA-F]$/.test(ch);
+
+/**
+ * Splits a typed line into arguments, the way a shell does:
+ *
+ * - Spaces and tabs separate arguments.
+ * - "Double quotes" group words and allow escapes: \n \r \t \" \\ and \xHH for any byte.
+ * - 'Single quotes' group words with no escapes: everything inside is literal.
+ * - Quoted and bare parts next to each other join into one argument: a"b c" is `ab c`.
+ * - A backslash outside quotes is an ordinary character.
+ *
+ * Returns bytes, not strings, because \xHH can make any byte, including invalid UTF-8.
+ * Everything else is encoded as UTF-8.
+ */
+export function tokenize(line: string): Buffer[] {
+  const args: Buffer[] = [];
+  // Code points, not UTF-16 units, so an emoji is one character.
+  const chars = Array.from(line);
+  /** Bytes of the argument being built. */
+  let bytes: number[] = [];
+  /** True once the current argument has started, even if still empty: "" is an argument. */
+  let inArg = false;
+  let quote: '"' | "'" | undefined;
+
+  const pushText = (text: string): void => {
+    for (const byte of Buffer.from(text, "utf8")) bytes.push(byte);
+  };
+  const finishArg = (): void => {
+    if (inArg) args.push(Buffer.from(bytes));
+    bytes = [];
+    inArg = false;
+  };
+
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      else pushText(ch);
+    } else if (quote === '"') {
+      if (ch === '"') {
+        quote = undefined;
+      } else if (ch === "\\") {
+        const next = chars[i + 1];
+        if (next === "x") {
+          const hi = chars[i + 2];
+          const lo = chars[i + 3];
+          if (!isHex(hi) || !isHex(lo)) {
+            throw new TokenizeError(`\\x must be followed by two hex digits (column ${i + 1})`);
+          }
+          bytes.push(Number.parseInt(hi! + lo!, 16));
+          i += 3;
+        } else if (next !== undefined && next in ESCAPES) {
+          bytes.push(ESCAPES[next]!);
+          i += 1;
+        } else {
+          const shown = next === undefined ? "at end of line" : `\\${next}`;
+          throw new TokenizeError(`unknown escape ${shown} (column ${i + 1})`);
+        }
+      } else {
+        pushText(ch);
+      }
+    } else if (isSpace(ch)) {
+      finishArg();
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      inArg = true;
+    } else {
+      pushText(ch);
+      inArg = true;
+    }
+  }
+
+  if (quote !== undefined) throw new TokenizeError(`unclosed ${quote} quote`);
+  finishArg();
+  return args;
+}
+```
+
+**What it does.** `SET greeting "hello world"` → `[SET, greeting, hello world]`, as bytes.
+
+**It is a state machine.** At each character the code is in one of three states, held in
+`quote`:
+
+| State `quote` | Meaning              | A space…             | `"`                 | `'`                 | `\`                 |
+| ------------- | -------------------- | -------------------- | ------------------- | ------------------- | ------------------- |
+| `undefined`   | Outside quotes       | ends the argument    | opens double quotes | opens single quotes | is an ordinary char |
+| `'"'`         | Inside double quotes | is part of the value | closes them         | is an ordinary char | starts an escape    |
+| `"'"`         | Inside single quotes | is part of the value | is an ordinary char | closes them         | is an ordinary char |
+
+Writing the rules as a table first, then coding one `if` branch per state, is how most parsers
+are built. Here the whole parser is 60 lines.
+
+**`inArg`, and why `""` is an argument.** `SET k ""` means "set k to the empty value". If the
+code only finished an argument when it had bytes, the empty quotes would vanish and the server
+would get `SET k`, which is the wrong number of arguments. `inArg` records that an argument has
+**started**, even with no bytes yet. Opening a quote sets it.
+
+**Why bytes, not strings.** `"\xff"` must produce the byte `0xff`. But `0xff` alone isn't valid
+UTF-8, so no JavaScript string can hold it in a way that encodes back to that byte. So each
+argument is built as a `number[]` of bytes:
+
+- Typed characters are encoded as UTF-8 (`pushText`).
+- `\xHH` pushes the byte directly.
+
+This matches the database: keys and values are bytes (ADR-0002).
+
+**`Array.from(line)`**, not `line[i]`. JavaScript strings are UTF-16: 😀 is **two** units (a
+surrogate pair). Indexing by unit would split it, and `Buffer.from` of half a pair gives the
+replacement character `�`. `Array.from` splits by **code point**, so 😀 is one element.
+
+**Strict escapes.** `"\q"` is an error, not "backslash q" or "q". A guess would silently store
+something the user didn't mean, and they'd only find out later. The same reasoning made the
+server's integer parsing strict in Stage 5.
+
+**Columns in errors.** `unknown escape \q (column 5)` tells the user where to look in a long line.
+
+### File 2: `cli/src/format.ts`
+
+```ts
+import type { RespValue } from "@kvdb/protocol";
+
+/** Commands whose bulk reply is JSON: shown pretty-printed instead of as one quoted line. */
+const JSON_COMMANDS = new Set(["STATS", "COMPACT"]);
+
+/**
+ * Shows bytes as a double-quoted string that `tokenize` reads back as the same bytes.
+ * Printable ASCII is shown as it is; everything else (control characters, bytes of UTF-8
+ * text beyond ASCII, invalid UTF-8) is escaped, so a value can never send terminal control
+ * sequences or be confused with another value.
+ */
+export function quoteBytes(bytes: Uint8Array): string {
+  let out = '"';
+  for (const byte of bytes) {
+    if (byte === 0x22) out += '\\"';
+    else if (byte === 0x5c) out += "\\\\";
+    else if (byte === 0x0a) out += "\\n";
+    else if (byte === 0x0d) out += "\\r";
+    else if (byte === 0x09) out += "\\t";
+    else if (byte >= 0x20 && byte <= 0x7e) out += String.fromCharCode(byte);
+    else out += `\\x${byte.toString(16).padStart(2, "0")}`;
+  }
+  return out + '"';
+}
+
+/**
+ * For a person at a terminal: the kind of each reply is visible, so a missing key `(nil)`,
+ * an empty value `""`, the number `(integer) 1` and the string `"1"` all look different.
+ * `command` is the command's name, upper-case; it only changes how JSON replies are shown.
+ */
+export function formatHuman(reply: RespValue, command = ""): string {
+  switch (reply.kind) {
+    case "simple":
+      return reply.value;
+    case "error":
+      return `(error) ${reply.message}`;
+    case "integer":
+      return `(integer) ${reply.value}`;
+    case "bulk":
+      if (reply.value === null) return "(nil)";
+      if (JSON_COMMANDS.has(command)) {
+        try {
+          return JSON.stringify(JSON.parse(reply.value.toString("utf8")), null, 2);
+        } catch {
+          // Not JSON after all: fall through and show it quoted.
+        }
+      }
+      return quoteBytes(reply.value);
+    case "array":
+      // The server never sends arrays (Stage 5), but show one sensibly if it ever does.
+      if (reply.items === null) return "(nil)";
+      if (reply.items.length === 0) return "(empty array)";
+      return reply.items.map((item, i) => `${i + 1}) ${formatHuman(item)}`).join("\n");
+  }
+}
+
+/**
+ * For scripts and pipes: values as they are, byte for byte, with no quotes or escapes, so
+ * `kvdb-cli GET photo > photo.jpg` saves the exact bytes. A missing key is empty, like
+ * redis-cli: use EXISTS to tell it apart from an empty value.
+ */
+export function formatRaw(reply: RespValue): Buffer {
+  switch (reply.kind) {
+    case "simple":
+      return Buffer.from(reply.value, "utf8");
+    case "error":
+      return Buffer.from(reply.message, "utf8");
+    case "integer":
+      return Buffer.from(String(reply.value), "utf8");
+    case "bulk":
+      return reply.value ?? Buffer.alloc(0);
+    case "array":
+      return Buffer.concat(
+        (reply.items ?? []).flatMap((item, i) =>
+          i === 0 ? [formatRaw(item)] : [NEWLINE, formatRaw(item)],
+        ),
+      );
+  }
+}
+
+const NEWLINE = Buffer.from("\n");
+```
+
+**`quoteBytes`: the reverse of `tokenize`.** Every byte is shown in a form the tokenizer reads
+back as that byte:
+
+- Printable ASCII (`0x20`–`0x7e`) as it is.
+- `"` and `\` escaped, so they don't end the string or start an escape.
+- `\n \r \t` by name, for readability.
+- Everything else as `\xHH`.
+
+The tests check `tokenize(quoteBytes(b))` equals `[b]` for 500 random buffers and for all 256
+byte values. This is called a **round-trip property**: instead of a few examples, a rule that
+must hold for every input.
+
+**Why escape bytes beyond ASCII, even valid UTF-8 like `é`?**
+
+1. **Terminal safety.** Terminals obey **escape sequences**: `ESC [ 2 J` clears the screen; others
+   move the cursor, change the window title, and on some terminals worse. A stored value is data
+   from anyone who could write to the database. Printing it raw lets that data control the
+   user's terminal. Escaping every non-printable byte makes that impossible (one test checks
+   exactly `ESC [ 2 J`).
+2. **Honesty.** A value can be invalid UTF-8. Decoding it would show `�` and hide which bytes are
+   really there.
+
+`redis-cli` makes the same choice, which is why it shows Chinese text as `\xe4\xbd\xa0…`. The
+trade-off: non-English text is hard to read in labelled mode. `--raw` shows it as text.
+
+**`formatHuman`: the kind of every reply is visible.** Without labels, four different replies
+would all print as `1` or as nothing:
+
+| Reply                  | Labelled      | Bare    |
+| ---------------------- | ------------- | ------- |
+| Integer 1 (`EXISTS`)   | `(integer) 1` | `1`     |
+| The value "1" (`GET`)  | `"1"`         | `1`     |
+| An empty value (`GET`) | `""`          | (empty) |
+| A missing key (`GET`)  | `(nil)`       | (empty) |
+
+**The `switch` has no `default`.** Every `kind` of `RespValue` has a `case` that returns. If
+someone adds a sixth kind to the union in `protocol`, TypeScript reports this function as able to
+fall off the end, so the compiler points at every place that must handle the new kind. A
+`default` would hide that.
+
+**JSON for `STATS` and `COMPACT`.** The server sends their result as a JSON string (Stage 5).
+Quoted, it would be one long line of `\"`. Pretty-printed it's readable. It only applies to
+those two commands, so a **value** that happens to be JSON is still shown quoted. Showing it any
+other way would hide that it's a stored string. If parsing fails, the code falls back to quoting.
+
+**`formatRaw`: for scripts.** No quotes, no labels, no escapes: the bytes themselves. A missing key
+is empty, like `redis-cli --raw`; a script that must tell "missing" from "empty" uses `EXISTS`.
+
+### File 3: `cli/src/help.ts`
+
+```ts
+/** One server command, for `help` and tab completion. */
+export interface CommandHelp {
+  name: string;
+  args: string;
+  summary: string;
+}
+
+/** The commands the server knows (Stage 5), in the order `help` lists them. */
+export const COMMANDS: readonly CommandHelp[] = [
+  { name: "PING", args: "", summary: "Check the server is alive. Replies PONG." },
+  { name: "GET", args: "key", summary: "Get the value of a key, or (nil) if missing." },
+  { name: "SET", args: "key value", summary: "Set a key to a value." },
+  { name: "DEL", args: "key [key ...]", summary: "Delete keys. Replies how many existed." },
+  { name: "EXISTS", args: "key [key ...]", summary: "Count how many of the keys exist." },
+  { name: "STATS", args: "", summary: "Show the database's statistics." },
+  { name: "COMPACT", args: "", summary: "Run compaction and show what it did." },
+  { name: "QUIT", args: "", summary: "Ask the server to close the connection." },
+];
+
+/** Words the CLI handles itself; they are never sent to the server. */
+export const LOCAL_COMMANDS: readonly CommandHelp[] = [
+  { name: "help", args: "[command]", summary: "Show this help, or one command's." },
+  { name: "exit", args: "", summary: "Leave the CLI (also: quit, Ctrl+D)." },
+];
+
+const usage = (c: CommandHelp): string => (c.args ? `${c.name} ${c.args}` : c.name);
+
+/** The text `help` prints: every command, or one if `name` is given. */
+export function helpText(name?: string): string {
+  if (name !== undefined) {
+    const wanted = name.toUpperCase();
+    const found = [...COMMANDS, ...LOCAL_COMMANDS].find((c) => c.name.toUpperCase() === wanted);
+    return found ? `${usage(found)}\n  ${found.summary}` : `no such command: ${name}`;
+  }
+  const lines = [...COMMANDS, ...LOCAL_COMMANDS].map((c) => `  ${usage(c).padEnd(24)}${c.summary}`);
+  return [
+    "Commands:",
+    ...lines,
+    "",
+    'Quote values with spaces: SET greeting "hello world". Inside double quotes,',
+    "\\n \\r \\t \\\" \\\\ and \\xHH (any byte) are escapes; 'single quotes' are literal.",
+  ].join("\n");
+}
+
+/**
+ * Tab completion for readline: completes the command name (the first word) only.
+ * Returns [matches, the text being completed], the shape readline expects.
+ */
+export function complete(line: string): [string[], string] {
+  if (/\s/.test(line)) return [[], line]; // past the first word: nothing to suggest
+  const prefix = line.toUpperCase();
+  const names = [...COMMANDS.map((c) => c.name), ...LOCAL_COMMANDS.map((c) => c.name)];
+  // Keep the case the user typed in: "ge" completes to "get", "GE" to "GET".
+  const lower = line !== "" && line === line.toLowerCase();
+  const matches = names
+    .filter((n) => n.toUpperCase().startsWith(prefix))
+    .map((n) => (lower ? n.toLowerCase() : n));
+  return [matches, line];
+}
+```
+
+- **One table, two uses.** `COMMANDS` feeds both `help` and tab completion, so they can't
+  disagree. Adding a command to the server means adding one line here.
+- **`LOCAL_COMMANDS`**: `help` and `exit` are handled by the CLI itself (see `cli.ts`).
+- **`complete`** is called by readline when Tab is pressed. It returns
+  `[suggestions, the text being completed]`. With one suggestion readline fills it in; with
+  several it lists them. It only completes the first word, because keys aren't known in advance.
+  It keeps the case typed (`ge` → `get`), since commands work in any case.
+
+### File 4: `cli/src/cli.ts`
+
+```ts
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { ConnectionError, KVClient, ServerError } from "@kvdb/client";
+import type { RespValue } from "@kvdb/protocol";
+import { formatHuman, formatRaw } from "./format.js";
+import { complete, helpText } from "./help.js";
+import { TokenizeError, tokenize } from "./tokenize.js";
+
+export const DEFAULT_HOST = "127.0.0.1";
+export const DEFAULT_PORT = 7379;
+
+/** Exit codes, the way shells read them: 0 success, 1 a command failed, 2 bad usage. */
+export const EXIT_OK = 0;
+export const EXIT_FAILED = 1;
+export const EXIT_USAGE = 2;
+
+/** Where the CLI reads and writes. The real program passes process.stdin/stdout/stderr. */
+export interface CliIO {
+  stdin: Readable;
+  stdout: Writable;
+  stderr: Writable;
+  /** A person is typing at a terminal: show a prompt and keep going after errors. */
+  stdinIsTTY: boolean;
+  /** Output goes to a terminal: show replies for people, unless --raw says otherwise. */
+  stdoutIsTTY: boolean;
+}
+
+export interface CliOptions {
+  host: string;
+  port: number;
+  /** Print values as bare bytes (for scripts) instead of quoted and labelled. */
+  raw: boolean;
+  help: boolean;
+  /** A command given on the command line: run it once and exit. Empty: read from stdin. */
+  command: string[];
+}
+
+/** The command line itself is wrong, e.g. an unknown option. */
+export class UsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsageError";
+  }
+}
+
+export const USAGE = `Usage: kvdb-cli [options] [command [arg ...]]
+
+With a command, runs it and exits. Without one, reads commands from stdin:
+interactively with a prompt at a terminal, or one per line from a pipe.
+
+Options:
+  --host <host>   Server host (default ${DEFAULT_HOST})
+  --port <port>   Server port (default ${DEFAULT_PORT})
+  --raw           Print bare values (default when output is not a terminal)
+  --no-raw        Print quoted, labelled values (default at a terminal)
+  --help          Show this help
+
+Examples:
+  kvdb-cli SET greeting "hello world"
+  kvdb-cli --raw GET photo > photo.jpg
+  printf 'SET a 1\\nGET a\\n' | kvdb-cli`;
+
+/**
+ * Reads options up to the first word that isn't one: that word and everything after it are
+ * the command, untouched, so `kvdb-cli SET k --raw` stores the value "--raw".
+ */
+export function parseCliArgs(argv: readonly string[], stdoutIsTTY: boolean): CliOptions {
+  const options: CliOptions = {
+    host: DEFAULT_HOST,
+    port: DEFAULT_PORT,
+    raw: !stdoutIsTTY,
+    help: false,
+    command: [],
+  };
+  let i = 0;
+  const valueOf = (name: string, inline: string | undefined): string => {
+    if (inline !== undefined) return inline;
+    const next = argv[++i];
+    if (next === undefined) throw new UsageError(`${name} needs a value`);
+    return next;
+  };
+
+  for (; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      i++;
+      break;
+    }
+    if (!arg.startsWith("--")) break;
+    const eq = arg.indexOf("=");
+    const name = eq === -1 ? arg : arg.slice(0, eq);
+    const inline = eq === -1 ? undefined : arg.slice(eq + 1);
+
+    if (name === "--host") {
+      options.host = valueOf(name, inline);
+    } else if (name === "--port") {
+      const text = valueOf(name, inline);
+      const port = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+      if (!(port >= 1 && port <= 65535)) {
+        throw new UsageError(`--port must be a number from 1 to 65535, got "${text}"`);
+      }
+      options.port = port;
+    } else if (name === "--raw" || name === "--no-raw" || name === "--help") {
+      if (inline !== undefined) throw new UsageError(`${name} takes no value`);
+      if (name === "--help") options.help = true;
+      else options.raw = name === "--raw";
+    } else {
+      throw new UsageError(`unknown option ${name}`);
+    }
+  }
+
+  options.command = argv.slice(i);
+  return options;
+}
+
+/** The command was never sent: connecting failed, or the connection was already gone. */
+class NotSent extends Error {}
+
+/**
+ * The connection to the server. With `reconnect` (the REPL), a lost connection is opened again
+ * by the next command, so a server restart doesn't end the session. Without it (scripts), a
+ * lost connection is an error: a script shouldn't carry on as if nothing happened.
+ * It never resends a command: one in flight when the connection dropped may already have run.
+ */
+class Session {
+  #client: KVClient | undefined;
+
+  constructor(
+    readonly host: string,
+    readonly port: number,
+    readonly reconnect: boolean,
+  ) {}
+
+  get connected(): boolean {
+    return this.#client?.isOpen === true;
+  }
+
+  async connect(): Promise<void> {
+    try {
+      this.#client = await KVClient.connect({ host: this.host, port: this.port });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new NotSent(`could not connect to ${this.host}:${this.port}: ${reason}`, {
+        cause: err,
+      });
+    }
+  }
+
+  /** Sends a command. An error reply is returned, not thrown: it's a normal thing to print. */
+  async send(args: Buffer[]): Promise<RespValue> {
+    if (!this.connected) {
+      if (this.#client !== undefined && !this.reconnect) {
+        throw new NotSent(`the connection to ${this.host}:${this.port} was lost`);
+      }
+      await this.connect();
+    }
+    try {
+      return await this.#client!.command(...args);
+    } catch (err) {
+      if (err instanceof ServerError) return { kind: "error", message: err.message };
+      throw err;
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.#client?.close();
+    this.#client = undefined;
+  }
+}
+
+/** What one command led to. `fatal`: stop reading more (only outside the REPL). */
+type Outcome = "ok" | "failed" | "exit" | "fatal";
+
+class Runner {
+  readonly #session: Session;
+
+  constructor(
+    readonly io: CliIO,
+    readonly options: CliOptions,
+    /** A person is at the prompt: errors are shown and the CLI carries on. */
+    readonly interactive: boolean,
+  ) {
+    this.#session = new Session(options.host, options.port, interactive);
+  }
+
+  /**
+   * Runs one command. `exactValue`: print a value with no newline after it (one-shot raw
+   * output to a file or pipe, so `> photo.jpg` gets exactly the value's bytes).
+   */
+  async run(args: Buffer[], exactValue = false): Promise<Outcome> {
+    if (args.length === 0) return "ok";
+    const name = args[0]!.toString("utf8").toUpperCase();
+
+    // Handled here, never sent. QUIT too: the server would only close the connection.
+    if (name === "EXIT" || name === "QUIT") return "exit";
+    if (name === "HELP") {
+      this.#out(`${helpText(args[1]?.toString("utf8"))}\n`);
+      return "ok";
+    }
+
+    let reply: RespValue;
+    try {
+      reply = await this.#session.send(args);
+    } catch (err) {
+      if (err instanceof NotSent) {
+        this.#err(`${err.message}; the command was not sent\n`);
+      } else if (err instanceof ConnectionError) {
+        this.#err(
+          `connection lost: ${err.message}. The command may or may not have run; ` +
+            `check before running it again.\n`,
+        );
+      } else {
+        throw err;
+      }
+      return this.interactive ? "failed" : "fatal";
+    }
+
+    this.#printReply(reply, name, exactValue);
+    return reply.kind === "error" ? "failed" : "ok";
+  }
+
+  /** The REPL and pipe modes: one command per line until EOF, `exit` or a fatal error. */
+  async runLines(): Promise<number> {
+    const { io, interactive } = this;
+    // Connect before reading any input. Lines typed meanwhile wait in stdin; readline would
+    // read them at once and emit them before the loop below is listening, losing them.
+    if (interactive) {
+      try {
+        await this.#session.connect();
+      } catch (err) {
+        this.#err(`${(err as Error).message}\ncommands will try again; type help for help\n`);
+      }
+    }
+    // readline's line editing and history need a real terminal (one with raw mode). A test
+    // can be "interactive" with plain streams: then it gets prompts, without line editing.
+    const terminal = interactive && "setRawMode" in io.stdin;
+    const rl = createInterface({
+      input: io.stdin,
+      output: interactive ? io.stdout : undefined,
+      terminal,
+      historySize: 1000,
+      ...(terminal ? { completer: complete } : {}),
+    });
+    // Ctrl+C at the prompt leaves, like Ctrl+D. (In a terminal readline catches it, so it
+    // never becomes a SIGINT signal for the process.)
+    rl.on("SIGINT", () => rl.close());
+
+    const prompt = (): void => {
+      if (!interactive) return;
+      rl.setPrompt(this.#session.connected ? `${this.#address()}> ` : "not connected> ");
+      rl.prompt();
+    };
+
+    let anyFailed = false;
+    prompt();
+    // `for await` takes one line at a time, so a pasted block runs in order, each command
+    // after the previous one's reply.
+    for await (const line of rl) {
+      let args: Buffer[];
+      try {
+        args = tokenize(line);
+      } catch (err) {
+        if (!(err instanceof TokenizeError)) throw err;
+        this.#err(`(error) ${err.message}\n`);
+        anyFailed = true;
+        prompt();
+        continue;
+      }
+      const outcome = await this.run(args);
+      if (outcome === "exit" || outcome === "fatal") {
+        if (outcome === "fatal") anyFailed = true;
+        break;
+      }
+      if (outcome === "failed") anyFailed = true;
+      prompt();
+    }
+    rl.close();
+    await this.#session.close();
+    if (interactive) return EXIT_OK; // a person saw each error as it happened
+    return anyFailed ? EXIT_FAILED : EXIT_OK;
+  }
+
+  /** One-shot mode: the command from the command line, then exit. */
+  async runOnce(command: string[]): Promise<number> {
+    // The shell already did the quoting, so the arguments are used as they are (as UTF-8).
+    const args = command.map((word) => Buffer.from(word, "utf8"));
+    const outcome = await this.run(args, this.options.raw && !this.io.stdoutIsTTY);
+    await this.#session.close();
+    return outcome === "ok" || outcome === "exit" ? EXIT_OK : EXIT_FAILED;
+  }
+
+  #printReply(reply: RespValue, name: string, exactValue: boolean): void {
+    // Error replies go to stderr for scripts, so stdout holds only real values.
+    const toErr = reply.kind === "error" && !this.interactive;
+    const body = this.options.raw ? formatRaw(reply) : Buffer.from(formatHuman(reply, name));
+    // Only a value is left bare: OK, numbers and errors are lines like any other.
+    const newline = !(exactValue && reply.kind === "bulk");
+    const bytes = newline ? Buffer.concat([body, Buffer.from("\n")]) : body;
+    (toErr ? this.io.stderr : this.io.stdout).write(bytes);
+  }
+
+  #address(): string {
+    return `${this.options.host}:${this.options.port}`;
+  }
+
+  #out(text: string): void {
+    this.io.stdout.write(text);
+  }
+
+  #err(text: string): void {
+    this.io.stderr.write(text);
+  }
+}
+
+/** The whole CLI. Returns the exit code instead of exiting, so tests can run it in-process. */
+export async function runCli(argv: readonly string[], io: CliIO): Promise<number> {
+  let options: CliOptions;
+  try {
+    options = parseCliArgs(argv, io.stdoutIsTTY);
+  } catch (err) {
+    if (!(err instanceof UsageError)) throw err;
+    io.stderr.write(`kvdb-cli: ${err.message}\n\n${USAGE}\n`);
+    return EXIT_USAGE;
+  }
+  if (options.help) {
+    io.stdout.write(`${USAGE}\n`);
+    return EXIT_OK;
+  }
+
+  if (options.command.length > 0) {
+    return new Runner(io, options, false).runOnce(options.command);
+  }
+  return new Runner(io, options, io.stdinIsTTY).runLines();
+}
+```
+
+**`CliIO`: dependency injection, without the jargon.** The program never touches `process.stdin`
+or `process.stdout` directly; it is **given** them. The real program passes the real ones
+(`main.ts`); tests pass `PassThrough` streams they can write to and read from. This is why 16
+end-to-end tests run in about a second with no child processes: a child process per test would
+take seconds each, and would make failures harder to read.
+
+**`parseCliArgs`: options stop at the command.** Node has `util.parseArgs` (the server uses it),
+but it accepts options **anywhere**. `kvdb-cli SET k --raw` would then treat `--raw` as an option
+instead of the value. So the parser is hand-written: options are read until the first word that
+isn't one, and everything from there is the command, untouched. `--` ends options explicitly
+(`kvdb-cli -- GET --help` gets the key `--help`). This is the classic Unix convention.
+
+**Raw by default when stdout isn't a terminal.** `process.stdout.isTTY` is `true` at a terminal,
+`undefined` when output goes to a file or another program. People get labels; scripts get bare
+values. Both can be overridden with `--raw` and `--no-raw`. `ls` does the same: columns and
+colours at a terminal, one name per line into a pipe.
+
+**`Session`: the connection, and the reconnect rule.**
+
+- `connected` asks the client's `isOpen`.
+- `send` reconnects only if `reconnect` is true (the REPL). In a script, a connection that was
+  open and is now gone is an error, `NotSent`.
+- Error replies come back from the client as a thrown `ServerError`. `send` turns them back into
+  a reply value, because for a CLI an error reply is a normal result to print, not an exception.
+
+**Three kinds of failure, three messages.** Getting these exactly right is the main point of this
+file:
+
+| Situation                                    | Was the command run? | Message                                          |
+| -------------------------------------------- | -------------------- | ------------------------------------------------ |
+| Server replied with an error                 | It ran and failed    | `(error) INVALID_KEY …`                          |
+| Couldn't connect / connection known gone     | **No**: never sent   | `could not connect … ; the command was not sent` |
+| Connection dropped while waiting for a reply | **Unknown**          | `connection lost … may or may not have run`      |
+
+The third row is the important one. The bytes left this machine, and the server may have applied
+the `SET` and crashed before replying, or never received it. Nobody can tell from the client
+side. So the CLI says so and **doesn't retry**: for `SET` a retry is harmless, but for a command
+like "add 10 to the balance" it would apply twice. This is the **idempotency** problem:
+
+- A command is **idempotent** if running it twice has the same effect as once. `SET k v` and
+  `DEL k` are; "increment" and "append" are not.
+- Real systems that must retry safely attach a unique request ID, so the server can recognise a
+  duplicate and skip it.
+
+**`Outcome` and exit codes.** `run` returns what happened instead of printing and exiting, and the
+mode decides what it means:
+
+| Outcome  | REPL                    | Pipe                                    | One-shot |
+| -------- | ----------------------- | --------------------------------------- | -------- |
+| `ok`     | next prompt             | next line                               | exit 0   |
+| `failed` | next prompt             | next line, exit 1 at the end            | exit 1   |
+| `fatal`  | (never happens in REPL) | stop now, exit 1                        | exit 1   |
+| `exit`   | leave, exit 0           | stop, exit 0 (or 1 if something failed) | exit 0   |
+
+**`runLines`: the REPL and pipe mode share one loop.** The differences are a few `if
+(interactive)` checks: the prompt, the first connect, and reconnecting.
+
+- **`for await (const line of rl)`** takes one line at a time and **waits** for the command to
+  finish before taking the next. A user who pastes ten lines gets them run in order, each seeing
+  the previous one's result. With `rl.on("line", …)` instead, all ten handlers would start at
+  once.
+- **Connect before creating readline.** A bug found while building this (see "What building it
+  taught us").
+- **`terminal`** is true only for a real TTY: `"setRawMode" in io.stdin`. A terminal's input is
+  normally **line-buffered by the OS**: the program gets nothing until Enter. For arrow keys,
+  history and Tab, readline switches the terminal to **raw mode** and receives every keypress
+  itself. `PassThrough` streams have no raw mode, so tests get prompts but no line editing.
+- **Ctrl+C.** In raw mode, Ctrl+C is just a byte, `0x03`; the OS doesn't turn it into a `SIGINT`
+  signal, readline does, as a `"SIGINT"` event on the interface. Closing the interface there makes
+  Ctrl+C leave, like Ctrl+D.
+- **Ctrl+D** at an empty prompt means **end of input** (EOF); the `for await` loop ends.
+- **Exit code in the REPL is always 0**: a person saw every error as it happened. In pipe mode it
+  is 1 if anything failed, so a script can check `$?`.
+
+**`runOnce` and the exact-value rule.** One-shot arguments come from the shell, which already did
+the quoting, so they are used as they are; `tokenize` would wrongly re-interpret backslashes.
+When output is raw and not a terminal, a **value** is printed with nothing after it, so
+`kvdb-cli GET photo > photo.jpg` saves a valid file: an extra newline would corrupt it. Status
+lines, numbers and errors still end with a newline.
+
+**Errors to stderr in scripts.** Unix programs have two output streams: stdout for results,
+stderr for problems. `VALUE=$(kvdb-cli GET k)` captures only stdout; an error message there
+would end up **in the variable**. In the REPL both go to the same screen anyway, so error replies
+stay on stdout in order with everything else.
+
+### File 5: `cli/src/main.ts`
+
+```ts
+#!/usr/bin/env node
+// The kvdb-cli program: node packages/cli/dist/main.js [options] [command [arg ...]]
+import { runCli } from "./cli.js";
+
+// `kvdb-cli ... | head -1` closes the pipe early: stop quietly instead of crashing with EPIPE.
+process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code === "EPIPE") process.exit(process.exitCode ?? 0);
+  throw err;
+});
+
+// exitCode, not process.exit(): output still being written to a pipe is flushed first.
+process.exitCode = await runCli(process.argv.slice(2), {
+  stdin: process.stdin,
+  stdout: process.stdout,
+  stderr: process.stderr,
+  stdinIsTTY: process.stdin.isTTY === true,
+  stdoutIsTTY: process.stdout.isTTY === true,
+});
+```
+
+- **`#!/usr/bin/env node`** (the "shebang"): on Linux and macOS it lets the installed `kvdb-cli`
+  run directly. On Windows pnpm generates a `.cmd` wrapper instead.
+- **`process.exitCode = …`, not `process.exit(…)`.** `process.exit` stops **immediately**, even if
+  output written to a pipe hasn't been flushed yet; the end of a large value would be lost. Setting
+  `exitCode` lets Node finish writing, then exit with that code when nothing is left to do.
+- **EPIPE.** `kvdb-cli GET big | head -c 10`: `head` reads 10 bytes and exits, closing the pipe.
+  The CLI's next write fails with `EPIPE` ("broken pipe"). Unhandled, Node prints a crash trace for
+  what is normal Unix behaviour. The handler exits quietly instead.
+- **Top-level `await`** works because the package is an ES module (`"type": "module"`).
+
+### File 6: `cli/src/index.ts`
+
+```ts
+export {
+  type CliIO,
+  type CliOptions,
+  DEFAULT_HOST,
+  DEFAULT_PORT,
+  EXIT_FAILED,
+  EXIT_OK,
+  EXIT_USAGE,
+  USAGE,
+  UsageError,
+  parseCliArgs,
+  runCli,
+} from "./cli.js";
+export { formatHuman, formatRaw, quoteBytes } from "./format.js";
+export { COMMANDS, LOCAL_COMMANDS, type CommandHelp, complete, helpText } from "./help.js";
+export { TokenizeError, tokenize } from "./tokenize.js";
+```
+
+The CLI is mainly a program, but its pieces (tokenizer, formatter) are exported so later stages
+can reuse them. The dashboard's query console (Stage 8) can accept the same quoting.
+
+### The tests
+
+Three CLI test files with 50 tests, plus the one new client test; the whole project now has 194,
+all passing.
+
+**`tokenize.test.ts`**: the quoting rules, one per test, and every error.
+
+```ts
+import { describe, expect, it } from "vitest";
+import { TokenizeError, tokenize } from "../src/tokenize.js";
+
+/** The arguments as strings, for readable expectations. */
+const words = (line: string): string[] => tokenize(line).map((b) => b.toString("utf8"));
+
+describe("tokenize", () => {
+  it("splits on spaces and tabs, ignoring extra ones", () => {
+    expect(words("SET  key\tvalue")).toEqual(["SET", "key", "value"]);
+    expect(words("   GET k   ")).toEqual(["GET", "k"]);
+  });
+
+  it("returns nothing for an empty or blank line", () => {
+    expect(tokenize("")).toEqual([]);
+    expect(tokenize("  \t ")).toEqual([]);
+  });
+
+  it("groups words in double quotes", () => {
+    expect(words('SET greeting "hello world"')).toEqual(["SET", "greeting", "hello world"]);
+  });
+
+  it("groups words in single quotes, with no escapes", () => {
+    expect(words("SET k 'a \\n \" b'")).toEqual(["SET", "k", 'a \\n " b']);
+  });
+
+  it("keeps an empty quoted argument", () => {
+    expect(words('SET k ""')).toEqual(["SET", "k", ""]);
+    expect(words("SET k ''")).toEqual(["SET", "k", ""]);
+  });
+
+  it("joins quoted and bare parts that touch", () => {
+    expect(words(`a"b c"'d e'f`)).toEqual(["ab cd ef"]);
+  });
+
+  it("reads escapes inside double quotes", () => {
+    expect(words('"a\\nb\\rc\\td\\"e\\\\f"')).toEqual(['a\nb\rc\td"e\\f']);
+  });
+
+  it("reads \\xHH as one byte, including bytes that aren't valid UTF-8", () => {
+    expect(tokenize('"\\x00\\xff\\x41\\xAb"')).toEqual([Buffer.from([0x00, 0xff, 0x41, 0xab])]);
+  });
+
+  it("treats a backslash outside quotes as an ordinary character", () => {
+    expect(words("C:\\data\\x41")).toEqual(["C:\\data\\x41"]);
+  });
+
+  it("encodes other characters as UTF-8", () => {
+    expect(tokenize("héllo 😀")).toEqual([Buffer.from("héllo"), Buffer.from("😀")]);
+  });
+
+  it.each([
+    ['"open', /unclosed " quote/],
+    ["'open", /unclosed ' quote/],
+    ['"\\q"', /unknown escape \\q/],
+    ['"\\', /unknown escape at end of line/],
+    ['"\\x4"', /two hex digits/],
+    ['"\\xzz"', /two hex digits/],
+  ])("rejects %s", (line, message) => {
+    expect(() => tokenize(line)).toThrow(TokenizeError);
+    expect(() => tokenize(line)).toThrow(message);
+  });
+});
+```
+
+**`format.test.ts`**: labels, escaping, the round-trip property, help and completion.
+
+```ts
+import { randomBytes } from "node:crypto";
+import type { RespItem, RespValue } from "@kvdb/protocol";
+import { describe, expect, it } from "vitest";
+import { formatHuman, formatRaw, quoteBytes } from "../src/format.js";
+import { complete, helpText } from "../src/help.js";
+import { tokenize } from "../src/tokenize.js";
+
+const bulk = (value: string | Buffer | null): RespItem => ({
+  kind: "bulk",
+  value: typeof value === "string" ? Buffer.from(value) : value,
+});
+
+describe("quoteBytes", () => {
+  it("shows printable ASCII as it is", () => {
+    expect(quoteBytes(Buffer.from("hello world 123"))).toBe('"hello world 123"');
+  });
+
+  it("escapes quotes, backslashes and control characters", () => {
+    expect(quoteBytes(Buffer.from('a"b\\c\nd\re\tf'))).toBe('"a\\"b\\\\c\\nd\\re\\tf"');
+  });
+
+  it("escapes every other byte as \\xHH, so nothing reaches the terminal raw", () => {
+    // ESC [ 2 J would clear the screen if printed as it is.
+    expect(quoteBytes(Buffer.from([0x1b, 0x5b, 0x32, 0x4a]))).toBe('"\\x1b[2J"');
+    expect(quoteBytes(Buffer.from("é"))).toBe('"\\xc3\\xa9"');
+    expect(quoteBytes(Buffer.from([0x00, 0x7f, 0xff]))).toBe('"\\x00\\x7f\\xff"');
+  });
+
+  it("gives text that tokenize reads back as the same bytes, for any bytes", () => {
+    for (let i = 0; i < 500; i++) {
+      const bytes = randomBytes(i % 64);
+      expect(tokenize(quoteBytes(bytes))).toEqual([bytes]);
+    }
+    const every = Buffer.from(Array.from({ length: 256 }, (_, b) => b));
+    expect(tokenize(quoteBytes(every))).toEqual([every]);
+  });
+});
+
+describe("formatHuman", () => {
+  it("labels each kind of reply so they can't be confused", () => {
+    expect(formatHuman({ kind: "simple", value: "OK" })).toBe("OK");
+    expect(formatHuman({ kind: "error", message: "ERR nope" })).toBe("(error) ERR nope");
+    expect(formatHuman({ kind: "integer", value: 1 })).toBe("(integer) 1");
+    expect(formatHuman(bulk("1"))).toBe('"1"');
+    expect(formatHuman(bulk(""))).toBe('""');
+    expect(formatHuman(bulk(null))).toBe("(nil)");
+  });
+
+  it("pretty-prints the JSON of STATS and COMPACT", () => {
+    expect(formatHuman(bulk('{"keys":2}'), "STATS")).toBe('{\n  "keys": 2\n}');
+    expect(formatHuman(bulk('{"keys":2}'), "GET")).toBe('"{\\"keys\\":2}"'); // a value: quoted
+    expect(formatHuman(bulk("not json"), "STATS")).toBe('"not json"');
+  });
+
+  it("numbers the items of an array", () => {
+    const reply: RespValue = { kind: "array", items: [bulk("a"), { kind: "integer", value: 2 }] };
+    expect(formatHuman(reply)).toBe('1) "a"\n2) (integer) 2');
+    expect(formatHuman({ kind: "array", items: [] })).toBe("(empty array)");
+    expect(formatHuman({ kind: "array", items: null })).toBe("(nil)");
+  });
+});
+
+describe("formatRaw", () => {
+  it("prints bare values, byte for byte", () => {
+    expect(formatRaw({ kind: "simple", value: "OK" })).toEqual(Buffer.from("OK"));
+    expect(formatRaw({ kind: "integer", value: -3 })).toEqual(Buffer.from("-3"));
+    expect(formatRaw({ kind: "error", message: "ERR x" })).toEqual(Buffer.from("ERR x"));
+    expect(formatRaw(bulk(Buffer.from([0, 255])))).toEqual(Buffer.from([0, 255]));
+    expect(formatRaw(bulk(null))).toEqual(Buffer.alloc(0));
+  });
+});
+
+describe("help", () => {
+  it("lists every command, or one", () => {
+    expect(helpText()).toMatch(/SET key value/);
+    expect(helpText()).toMatch(/exit/);
+    expect(helpText("del")).toMatch(/^DEL key \[key \.\.\.\]\n/);
+    expect(helpText("nope")).toBe("no such command: nope");
+  });
+
+  it("completes the command name in the case typed", () => {
+    expect(complete("GE")).toEqual([["GET"], "GE"]);
+    expect(complete("ge")).toEqual([["get"], "ge"]);
+    expect(complete("e")[0]).toEqual(["exists", "exit"]);
+    expect(complete("GET k")).toEqual([[], "GET k"]);
+  });
+});
+```
+
+**`cli.test.ts`**: the program end to end, against a real engine and server.
+
+```ts
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { type AddressInfo, type Server, type Socket, connect, createServer } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { KV } from "@kvdb/engine";
+import { KVServer } from "@kvdb/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EXIT_FAILED, EXIT_OK, EXIT_USAGE, parseCliArgs, runCli } from "../src/cli.js";
+
+const B = (text: string): Buffer => Buffer.from(text);
+
+/** Streams for one CLI run. Output is collected as bytes, so binary values can be checked. */
+function makeIO(options: { stdinIsTTY?: boolean; stdoutIsTTY?: boolean } = {}) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const outChunks: Buffer[] = [];
+  const errChunks: Buffer[] = [];
+  stdout.on("data", (c: Buffer) => outChunks.push(c));
+  stderr.on("data", (c: Buffer) => errChunks.push(c));
+  return {
+    io: {
+      stdin,
+      stdout,
+      stderr,
+      stdinIsTTY: options.stdinIsTTY ?? false,
+      stdoutIsTTY: options.stdoutIsTTY ?? false,
+    },
+    stdin,
+    out: () => Buffer.concat(outChunks),
+    text: () => Buffer.concat(outChunks).toString("utf8"),
+    errText: () => Buffer.concat(errChunks).toString("utf8"),
+  };
+}
+
+/** Passes bytes between the CLI and the server; `cut()` drops every connection, like a network
+ * failure or server restart, while still accepting new ones. */
+async function startProxy(targetPort: number) {
+  const pairs = new Set<[Socket, Socket]>();
+  const proxy = createServer((client) => {
+    const upstream = connect({ host: "127.0.0.1", port: targetPort });
+    const pair: [Socket, Socket] = [client, upstream];
+    pairs.add(pair);
+    client.pipe(upstream).pipe(client);
+    for (const s of pair) {
+      s.on("error", () => undefined);
+      s.on("close", () => {
+        pairs.delete(pair);
+        client.destroy();
+        upstream.destroy();
+      });
+    }
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  return {
+    port: (proxy.address() as AddressInfo).port,
+    connections: () => pairs.size,
+    cut: () => {
+      for (const [a, b] of pairs) {
+        a.destroy();
+        b.destroy();
+      }
+    },
+    close: () => new Promise<void>((resolve) => proxy.close(() => resolve())),
+  };
+}
+
+/** Waits until `pattern` has appeared in the output at least `times` times. */
+async function waitForText(read: () => string, pattern: RegExp, times = 1): Promise<void> {
+  await vi.waitUntil(() => (read().match(new RegExp(pattern, "g")) ?? []).length >= times, {
+    timeout: 5000,
+  });
+}
+
+describe("parseCliArgs", () => {
+  it("reads options up to the command, and leaves the command untouched", () => {
+    expect(parseCliArgs(["--host", "h", "--port=99", "SET", "k", "--raw"], true)).toEqual({
+      host: "h",
+      port: 99,
+      raw: false,
+      help: false,
+      command: ["SET", "k", "--raw"],
+    });
+  });
+
+  it("defaults to raw output when stdout isn't a terminal", () => {
+    expect(parseCliArgs([], false).raw).toBe(true);
+    expect(parseCliArgs(["--no-raw"], false).raw).toBe(false);
+    expect(parseCliArgs(["--raw"], true).raw).toBe(true);
+  });
+
+  it("treats everything after -- as the command", () => {
+    expect(parseCliArgs(["--", "--help"], true).command).toEqual(["--help"]);
+  });
+
+  it.each([
+    [["--port", "0"], /--port must be/],
+    [["--port", "12x"], /--port must be/],
+    [["--port"], /needs a value/],
+    [["--raw=1"], /takes no value/],
+    [["--bogus"], /unknown option --bogus/],
+  ])("rejects %j", (argv, message) => {
+    expect(() => parseCliArgs(argv, true)).toThrow(message);
+  });
+});
+
+describe("kvdb-cli against a real server", () => {
+  let dir: string;
+  let db: KV;
+  let server: KVServer;
+  let port: number;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), "kvdb-cli-test-"));
+    db = await KV.open(dir);
+    server = await KVServer.start(db, { port: 0 });
+    port = server.port;
+  });
+
+  afterEach(async () => {
+    await server.close();
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const opts = (): string[] => ["--port", String(port)];
+
+  describe("one-shot mode", () => {
+    it("runs the command from the arguments and exits 0", async () => {
+      const { io, text } = makeIO({ stdoutIsTTY: true });
+      expect(await runCli([...opts(), "SET", "greeting", "hello world"], io)).toBe(EXIT_OK);
+      expect(text()).toBe("OK\n");
+      expect((await db.get(B("greeting")))?.toString()).toBe("hello world");
+    });
+
+    it("labels replies at a terminal", async () => {
+      await db.set(B("k"), B("1"));
+      const run = async (...command: string[]) => {
+        const t = makeIO({ stdoutIsTTY: true });
+        await runCli([...opts(), ...command], t.io);
+        return t.text();
+      };
+      expect(await run("GET", "k")).toBe('"1"\n');
+      expect(await run("GET", "missing")).toBe("(nil)\n");
+      expect(await run("EXISTS", "k")).toBe("(integer) 1\n");
+      expect(await run("STATS")).toMatch(/^\{\n {2}"/); // pretty JSON
+    });
+
+    it("prints exact bytes with --raw to a pipe: nothing added", async () => {
+      const value = Buffer.from([0x00, 0xff, 0x0a, 0x1b]);
+      await db.set(B("bin"), value);
+      const { io, out } = makeIO({ stdoutIsTTY: false });
+      expect(await runCli([...opts(), "GET", "bin"], io)).toBe(EXIT_OK);
+      expect(out()).toEqual(value);
+    });
+
+    it("leaves only values bare in raw output: OK and errors still end with a newline", async () => {
+      const set = makeIO({ stdoutIsTTY: false });
+      await runCli([...opts(), "SET", "k", "v"], set.io);
+      expect(set.text()).toBe("OK\n");
+      const bad = makeIO({ stdoutIsTTY: false });
+      await runCli([...opts(), "GET", ""], bad.io);
+      expect(bad.errText()).toMatch(/^INVALID_KEY .*\n$/);
+    });
+
+    it("sends an error reply to stderr and exits 1", async () => {
+      const { io, text, errText } = makeIO({ stdoutIsTTY: true });
+      expect(await runCli([...opts(), "GET", ""], io)).toBe(EXIT_FAILED);
+      expect(text()).toBe("");
+      expect(errText()).toMatch(/^\(error\) INVALID_KEY/);
+    });
+
+    it("exits 1 when it can't connect", async () => {
+      const unused = await new Promise<number>((resolve) => {
+        const s: Server = createServer().listen(0, "127.0.0.1", () => {
+          const p = (s.address() as AddressInfo).port;
+          s.close(() => resolve(p));
+        });
+      });
+      const { io, errText } = makeIO();
+      expect(await runCli(["--port", String(unused), "PING"], io)).toBe(EXIT_FAILED);
+      expect(errText()).toMatch(/could not connect to 127\.0\.0\.1:\d+: .*ECONNREFUSED/);
+    });
+
+    it("exits 2 on a bad option, and 0 for --help", async () => {
+      const bad = makeIO();
+      expect(await runCli(["--nope"], bad.io)).toBe(EXIT_USAGE);
+      expect(bad.errText()).toMatch(/unknown option --nope[\s\S]*Usage:/);
+      const help = makeIO();
+      expect(await runCli(["--help"], help.io)).toBe(EXIT_OK);
+      expect(help.text()).toMatch(/^Usage: kvdb-cli/);
+    });
+  });
+
+  describe("pipe mode", () => {
+    it("runs one command per line, in order, with no prompt", async () => {
+      const { io, stdin, text } = makeIO({ stdoutIsTTY: false });
+      stdin.end('SET a 1\nGET a\n\nSET b "x y"\nGET b\nGET missing\nDEL a b\n');
+      expect(await runCli(opts(), io)).toBe(EXIT_OK);
+      expect(text()).toBe("OK\n1\nOK\nx y\n\n2\n");
+    });
+
+    it("keeps going after an error but exits 1", async () => {
+      const { io, stdin, text, errText } = makeIO({ stdoutIsTTY: false });
+      stdin.end('GET ""\nSET k "open\nSET k v\n');
+      expect(await runCli(opts(), io)).toBe(EXIT_FAILED);
+      expect(text()).toBe("OK\n");
+      expect(errText()).toMatch(/INVALID_KEY[\s\S]*unclosed " quote/);
+      expect((await db.get(B("k")))?.toString()).toBe("v");
+    });
+
+    it("stops at exit, running nothing after it", async () => {
+      const { io, stdin } = makeIO();
+      stdin.end("SET a 1\nexit\nSET b 2\n");
+      expect(await runCli(opts(), io)).toBe(EXIT_OK);
+      expect(await db.get(B("b"))).toBeUndefined();
+    });
+
+    it("stops with exit 1 when the connection is lost", async () => {
+      const proxy = await startProxy(port);
+      try {
+        const { io, stdin, errText } = makeIO();
+        const done = runCli(["--port", String(proxy.port)], io);
+        stdin.write("SET a 1\n");
+        await vi.waitUntil(async () => (await db.get(B("a"))) !== undefined);
+        proxy.cut();
+        await vi.waitUntil(() => proxy.connections() === 0);
+        stdin.end("SET b 2\n");
+        expect(await done).toBe(EXIT_FAILED);
+        expect(errText()).toMatch(/connection to .* was lost; the command was not sent/);
+        expect(await db.get(B("b"))).toBeUndefined(); // not silently reconnected and run
+      } finally {
+        await proxy.close();
+      }
+    });
+  });
+
+  describe("interactive mode", () => {
+    it("shows a prompt with the address and labelled replies", async () => {
+      const { io, stdin, text } = makeIO({ stdinIsTTY: true, stdoutIsTTY: true });
+      const done = runCli(opts(), io);
+      const prompt = `127.0.0.1:${port}> `;
+      await waitForText(text, new RegExp(prompt));
+      stdin.write("set k v\n");
+      await waitForText(text, new RegExp(prompt), 2);
+      stdin.write("get k\n");
+      await waitForText(text, new RegExp(prompt), 3);
+      stdin.write("quit\n"); // handled by the CLI: leaves
+      expect(await done).toBe(EXIT_OK);
+      expect(text()).toBe(`${prompt}OK\n${prompt}"v"\n${prompt}`);
+    });
+
+    it("prints help, and errors without leaving", async () => {
+      const { io, stdin, text, errText } = makeIO({ stdinIsTTY: true, stdoutIsTTY: true });
+      const done = runCli(opts(), io);
+      stdin.write('help set\nGET ""\nSET k "open\nPING\n');
+      await waitForText(text, /PONG/);
+      stdin.end();
+      expect(await done).toBe(EXIT_OK);
+      expect(text()).toMatch(/SET key value\n {2}Set a key to a value\./);
+      expect(text()).toMatch(/\(error\) INVALID_KEY/); // error replies: stdout, in the REPL
+      expect(errText()).toMatch(/unclosed " quote/);
+    });
+
+    it("starts not connected when the server is down, then connects when it's back", async () => {
+      const proxy = await startProxy(port);
+      const proxyPort = proxy.port;
+      await proxy.close(); // nothing listening on proxyPort now
+      const { io, stdin, text, errText } = makeIO({ stdinIsTTY: true, stdoutIsTTY: true });
+      const done = runCli(["--port", String(proxyPort)], io);
+      await waitForText(text, /not connected> /);
+      expect(errText()).toMatch(/could not connect/);
+
+      stdin.write("PING\n"); // still down: an error, and the CLI carries on
+      await waitForText(text, /not connected> /, 2);
+
+      // The server comes back on the same port.
+      const back = createServer((c) => {
+        const up = connect({ host: "127.0.0.1", port });
+        c.pipe(up).pipe(c);
+        c.on("error", () => undefined);
+        up.on("error", () => undefined);
+      });
+      back.listen(proxyPort, "127.0.0.1");
+      await once(back, "listening");
+      try {
+        stdin.write("PING\n");
+        await waitForText(text, /PONG/);
+        await waitForText(text, new RegExp(`127\\.0\\.0\\.1:${proxyPort}> `));
+        stdin.end();
+        expect(await done).toBe(EXIT_OK);
+      } finally {
+        back.close();
+      }
+    });
+
+    it("reconnects after the connection drops, without resending anything", async () => {
+      const proxy = await startProxy(port);
+      try {
+        const { io, stdin, text } = makeIO({ stdinIsTTY: true, stdoutIsTTY: true });
+        const done = runCli(["--port", String(proxy.port)], io);
+        await waitForText(text, /> /);
+        stdin.write("SET a 1\n");
+        await waitForText(text, /OK/);
+        proxy.cut();
+        await vi.waitUntil(() => proxy.connections() === 0);
+        stdin.write("GET a\n"); // the CLI notices the old connection is gone and opens a new one
+        await waitForText(text, /"1"/);
+        stdin.end();
+        expect(await done).toBe(EXIT_OK);
+      } finally {
+        await proxy.close();
+      }
+    });
+  });
+});
+
+describe("a command in flight when the connection drops", () => {
+  it("is reported as maybe run, and not retried", async () => {
+    let received = 0;
+    // A server that reads the command, then dies before replying.
+    const fake = createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.on("data", () => {
+        received++;
+        socket.destroy();
+      });
+    });
+    fake.listen(0, "127.0.0.1");
+    await once(fake, "listening");
+    try {
+      const { io, stdin, text, errText } = makeIO({ stdinIsTTY: true, stdoutIsTTY: true });
+      const done = runCli(["--port", String((fake.address() as AddressInfo).port)], io);
+      await waitForText(text, /> /);
+      stdin.write("SET k v\n");
+      await waitForText(errText, /connection lost/);
+      expect(errText()).toMatch(/may or may not have run/);
+      stdin.end();
+      expect(await done).toBe(EXIT_OK);
+      expect(received).toBe(1); // sent once, never again
+    } finally {
+      fake.close();
+    }
+  });
+});
+```
+
+How the hard cases are tested:
+
+- **A dropped connection**: `startProxy` sits between the CLI and the server and passes bytes
+  both ways. `cut()` destroys every connection through it but keeps accepting new ones, which is
+  exactly what a server restart looks like to the CLI. The real server never notices.
+- **A command in flight**: a fake server reads the command and destroys the connection without
+  replying. The test checks the message says "may or may not have run" and that the fake server
+  received the command **once**: no retry.
+- **Server down, then back**: the test frees a port, starts the CLI on it (`not connected>`), then
+  starts a server on that same port and checks the next command works.
+
+**Mutation checks.** Each mutation was applied on its own, with the CLI and client tests run
+against it:
+
+| Mutation                                                | Caught by                                       |
+| ------------------------------------------------------- | ----------------------------------------------- |
+| `""` doesn't start an argument (`inArg` not set)        | "keeps an empty quoted argument"                |
+| `quoteBytes` doesn't escape `"`                         | round-trip property                             |
+| The DEL byte `0x7f` printed raw                         | "escapes every other byte"                      |
+| Scripts reconnect silently                              | "stops with exit 1 when the connection is lost" |
+| REPL skips the first connect                            | "shows a prompt with the address…"              |
+| Error replies on stdout in scripts                      | "sends an error reply to stderr"                |
+| Pipe mode ignores failures (always exit 0)              | "keeps going after an error but exits 1"        |
+| Newline after exact values                              | "prints exact bytes with --raw to a pipe"       |
+| `QUIT` sent to the server instead of handled locally    | "shows a prompt…" (an extra `OK` appears)       |
+| `isOpen` always true                                    | "reconnects after the connection drops…"        |
+| An in-flight command retried after the connection drops | "is reported as maybe run, and not retried"     |
+
+All 11 caught. A twelfth was a real bug, found by a failing test (below).
+
+## What building it taught us
+
+**1. Lines typed during the first connect were lost.** The first version created the readline
+interface, then awaited the initial connect, then started `for await`. A test that wrote four
+lines at once timed out: nothing ran. The reason:
+
+- readline starts reading stdin **as soon as it is created**, and emits a `"line"` event for each
+  line.
+- The `for await` loop only starts listening when the loop begins, after the connect.
+- Lines emitted in between had no listener and were dropped.
+
+The fix: connect **first**, then create readline. Until something reads stdin, its data waits in
+the stream's buffer, so nothing is lost.
+
+**The general lesson:** events are only delivered to listeners that exist when they fire.
+"Subscribe, then await something, then start listening" is a classic way to lose events.
+
+**2. Pipe mode reconnected silently.** `Session` first reconnected in every mode. A script that
+lost its connection halfway would carry on with the second half on a new connection, and exit
+0, as if nothing had happened. That is what the ADR's decision 4 said **not** to do, and the
+test for it failed. Now only the REPL reconnects; scripts stop with exit 1 and "not sent".
+
+**3. "Nothing added" was too broad.** The rule "raw output to a pipe gets no newline" was first
+applied to every reply. The smoke test showed `INVALID_KEY key must be non emptyexit=1`: the
+error ran into the shell's next output. Only a **value** needs exact bytes; `OK`, numbers and
+errors are lines. Found by running the real program, not by a test: tests check what you thought
+of; running the thing finds what you didn't.
+
+## Questions and answers
+
+**Q6.1** _"Why does your CLI print `\xff` instead of the raw byte? What could go wrong if it
+printed values as they are?"_
+
+_Answer:_ Two reasons: safety and honesty.
+
+- **Safety.** A terminal doesn't just display bytes, it **obeys** some of them. Escape sequences
+  starting with the byte `0x1b` clear the screen, move the cursor, change colours or the window
+  title, and on some terminals do worse. A stored value is data from whoever wrote it. Printing it
+  raw would let that data control the terminal of whoever reads it. So in labelled mode every byte
+  outside printable ASCII is shown as `\xHH` and can't act on the terminal. A test checks that
+  `ESC [ 2 J` (clear screen) comes out as text.
+- **Honesty.** Values are bytes, not text, and can be invalid UTF-8. Decoding them would show `�`
+  and hide which bytes are really stored. Two different values could look identical.
+- **A bonus.** The escaped form is exactly what the tokenizer reads, so what you see can be pasted
+  back as input. A round-trip test proves `tokenize(quoteBytes(b))` gives back `b` for all 256
+  byte values and 500 random buffers.
+
+The cost: non-English text is unreadable in this mode (`é` shows as `\xc3\xa9`). `--raw`
+prints the bytes as they are, for when you **want** that, e.g. saving a file with
+`kvdb-cli GET photo > photo.jpg`.
+
+**Q6.2** _"How does your CLI know whether to show a prompt? What changes when its input is a
+pipe instead of a person?"_
+
+_Answer:_ It asks the operating system whether stdin is a terminal: `process.stdin.isTTY` is
+`true` at a terminal and `undefined` when input comes from a file or a pipe. Stdout gets the
+same check, separately.
+
+| Input is a person (terminal)                                       | Input is a pipe or file                               |
+| ------------------------------------------------------------------ | ----------------------------------------------------- |
+| Prompt showing the address, or `not connected>`                    | No prompt; it would only clutter the output           |
+| Line editing, history, Tab: readline puts the terminal in raw mode | Plain line reading                                    |
+| An error is shown and the session carries on                       | An error is noted; the exit code is 1 at the end      |
+| A lost connection reconnects on the next command                   | A lost connection stops the run, exit code 1          |
+| Exit code always 0: the person saw each error                      | Exit code tells the calling script if anything failed |
+
+Output has its own check: at a terminal, replies are labelled (`"v"`, `(nil)`); into a pipe,
+values are bare, so `X=$(kvdb-cli GET k)` gets just the value. Error replies go to stderr there,
+so they never end up in a captured value.
+
+The principle: a person can see and react, a script can't. So a script gets an exit code and a
+clean stdout instead of messages.
+
+**Q6.3** _"The connection drops while a `SET` is in flight. What does your CLI tell the user,
+and why can't it simply retry the command?"_
+
+_Answer:_ It prints "connection lost … The command may or may not have run; check before running
+it again", and it doesn't retry.
+
+**The client can't know whether the command ran.** The bytes left the machine. There are three
+possibilities:
+
+1. The server never got them.
+2. The server got them and crashed before running them.
+3. The server ran them, and the connection died before the reply came back.
+
+From the client side, all three look the same: no reply. This is a basic fact of distributed
+systems, sometimes called the **two generals problem**.
+
+**A retry is only safe for idempotent commands**, ones where running twice has the same effect as
+once:
+
+- `SET k v` twice leaves `k = v`, so here a retry would happen to be safe.
+- A command like "increment" or "append" run twice is wrong. If the CLI retried automatically, it
+  would need to know which commands are which, and get it right forever as commands are added.
+
+So the CLI reports and lets the person decide; for a `SET` they can just run it again. It
+separates this from the cases where it **knows** the command wasn't sent (couldn't connect, or the
+connection was already known to be gone). Those say "the command was not sent", so the user knows
+retrying is safe.
+
+Systems that need automatic retries (payment APIs, for example) solve this with an **idempotency
+key**: the client attaches a unique ID to each request, and the server remembers recent IDs and
+answers a duplicate with the original result instead of running it again.
