@@ -1,12 +1,12 @@
 import type { FileHandle } from "node:fs/promises";
 import { CorruptionError } from "./errors.js";
-import { isZeroRange, readExactly } from "./io.js";
+import { SequentialReader, isZeroRange } from "./io.js";
 import { HEADER_SIZE, type RecordType, decodeHeader, expectedCrc } from "./record.js";
 
 /** One valid record found while replaying a segment. */
 export interface LogRecord {
   type: RecordType;
-  /** A view into a Buffer made for this record only. Copy it if you keep it. */
+  /** A view into a shared read buffer (SequentialReader). Copy it if you keep it. */
   key: Buffer;
   /** Where the record starts. */
   offset: number;
@@ -38,11 +38,12 @@ export async function replaySegment(
   onRecord: (record: LogRecord) => void,
 ): Promise<ReplayResult> {
   const { size } = await file.stat();
-  const header = Buffer.alloc(HEADER_SIZE);
+  // Reads 1 MiB at a time: one system call per record made opening a large log very slow.
+  const reader = new SequentialReader(file, size);
   let offset = 0;
 
   while (offset < size) {
-    const step = await readStep(file, offset, size, header);
+    const step = await readStep(reader, offset, size);
 
     if (step.kind === "damaged") {
       // Torn tail only if nothing but zero bytes (or nothing at all) follows the damage.
@@ -59,16 +60,11 @@ export async function replaySegment(
 }
 
 /** Reads the record at `offset`, or describes how it is damaged. */
-async function readStep(
-  file: FileHandle,
-  offset: number,
-  size: number,
-  header: Buffer,
-): Promise<Step> {
+async function readStep(reader: SequentialReader, offset: number, size: number): Promise<Step> {
   if (size - offset < HEADER_SIZE) {
     return { kind: "damaged", reason: "truncated header", restStartsAt: size };
   }
-  await readExactly(file, header, offset);
+  const header = await reader.read(offset, HEADER_SIZE);
 
   let decoded;
   try {
@@ -86,8 +82,7 @@ async function readStep(
     return { kind: "damaged", reason: "truncated record", restStartsAt: size };
   }
 
-  const body = Buffer.alloc(keyLength + valueLength);
-  await readExactly(file, body, offset + HEADER_SIZE);
+  const body = await reader.read(offset + HEADER_SIZE, keyLength + valueLength);
   if (expectedCrc(header, body) !== crc) {
     return { kind: "damaged", reason: "checksum mismatch", restStartsAt: offset + recordSize };
   }

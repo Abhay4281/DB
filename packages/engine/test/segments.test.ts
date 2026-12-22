@@ -158,6 +158,7 @@ describe("segments", () => {
           { id: 1, bytes: 26, liveBytes: 13, active: false },
           { id: 2, bytes: 13, liveBytes: 13, active: true },
         ],
+        commits: { batches: 3, writes: 3 }, // each set was awaited: one commit each
       });
     });
 

@@ -1,6 +1,6 @@
 import { open as openFile, rm } from "node:fs/promises";
 import { CorruptionError } from "./errors.js";
-import { readExactly, writeAll } from "./io.js";
+import { BufferedWriter, SequentialReader } from "./io.js";
 import { type IndexEntry, type KeyDir, mapKey } from "./keydir.js";
 import { RecordType, decodeRecord } from "./record.js";
 import { replaySegment } from "./recovery.js";
@@ -53,6 +53,10 @@ export async function writeCompacted(
 
   const output = await openFile(tempPath, "w");
   try {
+    // Records are visited in file order, so each input can be read front to back in large
+    // chunks, and the output written in large chunks: two system calls per MiB, not per record.
+    const readers = new Map(inputs.map((s) => [s.id, new SequentialReader(s.file, s.size)]));
+    const writer = new BufferedWriter(output);
     const moves: Move[] = [];
     let size = 0;
     for (const [key, record] of records) {
@@ -76,13 +80,13 @@ export async function writeCompacted(
       // Otherwise keep the tombstone. Its key has an older copy in an input that may survive
       // a crash during step 3, and without the tombstone, the deleted key would come back.
 
-      const bytes = Buffer.alloc(record.size);
-      await readExactly(record.segment.file, bytes, record.offset);
+      const bytes = await readers.get(record.segment.id)!.read(record.offset, record.size);
       decodeRecord(bytes, record.offset); // verify the checksum: never copy damaged data
-      await writeAll(output, bytes);
+      await writer.write(bytes);
       if (move) moves.push(move);
       size += record.size;
     }
+    await writer.flush();
     await output.sync(); // the new file must be durable BEFORE it replaces anything
     await output.close();
     return { moves, size };

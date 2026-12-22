@@ -1,0 +1,16 @@
+{
+  "name": "@kvdb/bench",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "bench": "node dist/main.js"
+  },
+  "dependencies": {
+    "@kvdb/client": "workspace:*",
+    "@kvdb/engine": "workspace:*",
+    "@kvdb/server": "workspace:*"
+  }
+}

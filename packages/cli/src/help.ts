@@ -14,6 +14,7 @@ export const COMMANDS: readonly CommandHelp[] = [
   { name: "EXISTS", args: "key [key ...]", summary: "Count how many of the keys exist." },
   { name: "STATS", args: "", summary: "Show the database's statistics." },
   { name: "COMPACT", args: "", summary: "Run compaction and show what it did." },
+  { name: "METRICS", args: "", summary: "Show live metrics: commands, latency, connections." },
   { name: "QUIT", args: "", summary: "Ask the server to close the connection." },
 ];
 

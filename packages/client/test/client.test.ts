@@ -90,6 +90,13 @@ describe("KVClient", () => {
     await expect(client.ping()).rejects.toThrow(/bad reply from server/);
   });
 
+  it("parses the METRICS reply as JSON", async () => {
+    const body = JSON.stringify({ uptimeSeconds: 5 });
+    server = await fakeServer((socket) => socket.write(`$${body.length}\r\n${body}\r\n`));
+    client = await KVClient.connect({ port: portOf(server) });
+    expect(await client.metrics()).toEqual({ uptimeSeconds: 5 });
+  });
+
   it("rejects a reply of the wrong kind", async () => {
     server = await fakeServer((socket) => socket.write(":1\r\n"));
     client = await KVClient.connect({ port: portOf(server) });

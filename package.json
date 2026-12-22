@@ -15,6 +15,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test",
+    "bench": "pnpm build && node packages/bench/dist/main.js",
     "journal:pdf": "node scripts/build-journal-pdf.mjs"
   },
   "devDependencies": {

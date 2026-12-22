@@ -1,7 +1,9 @@
 import type { Socket } from "node:net";
+import { performance } from "node:perf_hooks";
 import type { KV } from "@kvdb/engine";
 import { ProtocolError, RespDecoder, type RespValue, encode } from "@kvdb/protocol";
-import { type CommandResult, execute } from "./commands.js";
+import { type CommandContext, type CommandResult, execute } from "./commands.js";
+import type { ServerMetrics } from "./metrics.js";
 
 export interface ConnectionLimits {
   maxBulkLength: number;
@@ -37,6 +39,8 @@ export class Connection {
   readonly #db: KV;
   readonly #decoder: RespDecoder;
   readonly #maxPending: number;
+  readonly #metrics: ServerMetrics;
+  readonly #context: CommandContext;
   /** Resolves when the socket is fully closed. */
   readonly closed: Promise<void>;
   /** Each command waits for this promise: the previous command. */
@@ -50,15 +54,25 @@ export class Connection {
   /** The client has finished sending (half-close). Its commands still get their replies. */
   #inputEnded = false;
 
-  constructor(id: number, socket: Socket, db: KV, limits: ConnectionLimits) {
+  constructor(
+    id: number,
+    socket: Socket,
+    db: KV,
+    limits: ConnectionLimits,
+    metrics: ServerMetrics,
+    context: CommandContext,
+  ) {
     this.id = id;
     this.#socket = socket;
     this.#db = db;
+    this.#metrics = metrics;
+    this.#context = context;
     this.#decoder = new RespDecoder(limits);
     this.#maxPending = limits.maxPending;
     this.closed = new Promise((resolve) => socket.once("close", () => resolve()));
 
     socket.on("data", (chunk: Buffer) => {
+      this.#metrics.bytesReceived(chunk.length);
       if (this.#stopped) return; // ignore anything sent after QUIT or a protocol error
       this.#decoder.push(chunk);
       this.#readCommands();
@@ -104,6 +118,7 @@ export class Connection {
         request = toRequest(value);
       } catch (err) {
         if (!(err instanceof ProtocolError)) throw err;
+        this.#metrics.protocolError();
         // We no longer know where the next command starts: reply (after the replies already
         // owed), then close.
         this.#stopped = true;
@@ -111,9 +126,22 @@ export class Connection {
         this.#enqueue(async () => ({ reply, close: true }));
         break;
       }
-      this.#enqueue(() => execute(this.#db, request));
+      this.#enqueue(() => this.#run(request));
     }
     this.#updateFlow();
+  }
+
+  /** Runs one command and records it in the metrics: its time in the server, and the outcome. */
+  async #run(request: Buffer[]): Promise<CommandResult> {
+    const start = performance.now();
+    const result = await execute(this.#db, request, this.#context);
+    const name = request[0]?.toString("latin1").toUpperCase() ?? "";
+    this.#metrics.commandRan(
+      name,
+      (performance.now() - start) * 1000,
+      result.reply.kind === "error",
+    );
+    return result;
   }
 
   #enqueue(run: () => Promise<CommandResult>): void {
@@ -126,7 +154,11 @@ export class Connection {
         if (this.#closing) return;
         const { reply, close } = await run();
         this.#commands++;
-        if (this.#socket.writable) this.#socket.write(encode(reply));
+        if (this.#socket.writable) {
+          const bytes = encode(reply);
+          this.#metrics.bytesSent(bytes.length);
+          this.#socket.write(bytes);
+        }
         if (close) {
           this.#closing = true;
           this.#stopped = true;

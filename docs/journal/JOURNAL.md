@@ -24,7 +24,7 @@ each stage together with their answers.
 | 4     | Segments and compaction    | **Done**    |
 | 5     | TCP server and protocol    | **Done**    |
 | 6     | CLI                        | **Done**    |
-| 7     | Metrics and benchmarks     | Not started |
+| 7     | Metrics and benchmarks     | **Done**    |
 | 8     | Dashboard                  | Not started |
 | 9     | Docker and CI hardening    | Not started |
 | E1–E6 | Extras (TTL → replication) | Not started |
@@ -8428,3 +8428,3440 @@ retrying is safe.
 Systems that need automatic retries (payment APIs, for example) solve this with an **idempotency
 key**: the client attaches a unique ID to each request, and the server remembers recent IDs and
 answers a duplicate with the original result instead of running it again.
+
+# 10. Stage 7 — Metrics and benchmarks
+
+**Status:** Done (22 Dec 2026). 226 / 226 tests, `pnpm check` green. Questions answered with model
+answers.
+
+## Goal
+
+Measure the database honestly, then use the numbers. Three parts:
+
+1. **Benchmarks:** repeatable experiments that answer "how fast?" for the engine and the server,
+   with latency **percentiles**, not just averages.
+2. **Optimisations deferred until they could be measured.** Earlier stages postponed these:
+   - group commit (ADR-0005: `fsync` costs about 12× in throughput);
+   - hint files (ADR-0007: start-up time);
+   - our CRC32 against Node's built-in one (ADR-0005);
+   - the cost of verified reads (ADR-0006).
+
+   Each is measured before and after; it is kept only if the numbers justify it.
+
+3. **Live metrics:** counters and latency histograms inside the running server. They are what
+   the dashboard (Stage 8) will draw.
+
+## Concepts
+
+### 1. Throughput and latency are different questions
+
+- **Throughput** asks how many operations per second the system can do.
+- **Latency** asks how long **one** operation takes.
+
+They pull against each other. Batching raises throughput, because many operations share one
+expensive step, but each operation waits for its batch. A system can do a million operations a
+second while every user waits half a second.
+
+### 2. Averages lie; percentiles don't
+
+Suppose 99 requests take 1 ms and 1 takes 1,000 ms. The **average** is 10.99 ms, a number that
+describes **no** request at all.
+
+**Percentiles** sort the measurements and report the value at a rank:
+
+- **p50 (the median):** half of the requests were faster than this. It is the typical
+  experience.
+- **p99:** 99% of the requests were faster, 1% slower. It is the experience of the unluckiest 1%.
+- **p99.9 and max:** the tail. Garbage-collection pauses, `fsync` stalls and lock waits live here.
+
+**Why the tail matters more than it looks.** A web page that makes 100 database calls needs **all**
+of them before it can render. If each has a 1% chance of hitting the p99 delay, the page hits it
+on 1 − 0.99¹⁰⁰ ≈ **63%** of loads. At scale, p99 becomes the median user's experience. This is
+called **tail latency amplification** (Dean and Barroso, "The Tail at Scale").
+
+### 3. Recording latency: samples or a histogram
+
+There are two ways to keep latency measurements.
+
+**Keep every sample**, then sort it:
+
+- Exact.
+- Memory grows with the number of requests. Fine for a 10-second benchmark; impossible for a
+  server that runs for months.
+
+**A histogram** counts how many measurements fell in each **bucket**, for example 1.0–1.1 ms. Its
+memory is fixed, whatever the number of requests:
+
+- A percentile is found by walking the buckets until the count reaches, say, 99% of the total.
+- The answer is only as precise as the bucket width.
+- With **logarithmic** buckets, each bucket is a fixed percentage wider than the last, for example
+  10%. The error is then always under 10%, whether the latency is 50 µs or 5 s.
+- Covering 1 µs to 1 minute this way takes about 200 counters.
+
+HdrHistogram, used by many databases and load generators, is a refined version of this idea.
+
+### 4. Benchmarking honestly
+
+**Warm-up.** V8 first runs JavaScript slowly, then compiles the hot parts (JIT compilation). The
+first thousands of operations are not representative: run a warm-up and throw it away.
+
+**The page cache.** After a write, the file's data sits in the operating system's memory. A read
+"from disk" is then really a read from RAM. Benchmarks must say which one they measure.
+
+**`fsync` depends on the hardware.** A laptop SSD, a server NVMe drive and a cloud disk differ by
+10× or more. Numbers are only meaningful next to a description of the machine.
+
+**Noise.** Other programs, CPU frequency scaling and antivirus scanners (on Windows especially)
+all disturb the results. Run several times and report the spread, not the best run.
+
+**Benchmark one thing at a time.** "Engine `set` with `sync: none`" and "`SET` over TCP" measure
+different things. Mixing them hides where time goes.
+
+**The client can be the bottleneck.** When the load generator and the server share one machine,
+they share the CPU. Say so.
+
+### 5. Coordinated omission
+
+A **closed-loop** load generator sends a request, waits for the reply, then sends the next. If the
+server stalls for 1 second, the generator **stops sending** for that second, so it records one slow
+request instead of the thousand that real users would have sent and that would all have waited.
+The measuring tool has coordinated with the system to omit the bad data. This is **coordinated
+omission** (a term from Gil Tene).
+
+An **open-loop** generator sends at a fixed rate whatever happens, and measures each request from
+when it **should** have been sent. That is honest about stalls, but harder to build.
+
+Many published benchmarks are closed-loop without saying so, so their p99 is far too good. Ours
+will say which kind it is.
+
+### 6. Group commit
+
+Today each `set` in `sync: "always"` mode does its own `write` and its own `fsync`. The `fsync`
+(about 1 ms here) dominates, so the engine manages about 930 durable writes per second, however
+many clients are waiting.
+
+**Group commit:** while one `fsync` runs, new writes queue up. When it finishes, **all** the
+queued records are written together and covered by **one** `fsync`. Every caller still hears
+"success" only after its record is on disk: durability is unchanged.
+
+- **With 1 client:** nothing changes, because there is never more than one write waiting.
+- **With 50 clients:** up to 50 writes share each `fsync`, so throughput can rise by up to 50×.
+- **The cost:** a write may wait for the `fsync` before it to finish. That is a slightly higher
+  minimum latency in exchange for much higher throughput under load. Its tail latency usually
+  **improves**, because the queue stops growing.
+
+PostgreSQL, MySQL and most other databases do this.
+
+### 7. Metrics: watching a running system
+
+A benchmark is an **experiment**: run it, read the result. **Metrics** are continuous observation
+of the real system, read by dashboards and alerts. Three basic kinds:
+
+| Kind      | Meaning                           | Examples                                      |
+| --------- | --------------------------------- | --------------------------------------------- |
+| Counter   | Only goes up                      | Commands run, bytes received, errors          |
+| Gauge     | Goes up and down; a current value | Open connections, keys, bytes on disk         |
+| Histogram | A distribution                    | Command latency, from which p50, p99 are read |
+
+**Rates come from counters.** Read "commands run" twice, 5 seconds apart, and divide the
+difference by 5. Storing a running total instead of a rate means no event is ever missed between
+two reads.
+
+### 8. Measuring start-up (hint files)
+
+`open()` reads every record of every segment to rebuild the index, values included. A hint file
+holds only each key's location, so a database with 1 GB of values but only 10 MB of keys could
+open roughly 100× faster. Whether that matters here depends on value sizes, which is exactly what
+a start-up benchmark measures before anything is built.
+
+## Decisions made
+
+Decided 22 Dec 2026, recorded in full in ADR-0010.
+
+| #   | Question     | Decision                                                                                                |
+| --- | ------------ | ------------------------------------------------------------------------------------------------------- |
+| 1   | Benchmarks   | Our own harness, `packages/bench`: warm-up, 3 runs, exact percentiles, machine description; closed-loop |
+| 2   | Optimisation | Measure every deferred item; build group commit; build the rest only if the numbers show a real problem |
+| 3   | Live metrics | A `METRICS` command over RESP, returning JSON (the dashboard reads it like any client)                  |
+| 4   | Histogram    | Our own log-bucket histogram: fixed memory, percentiles within 10%                                      |
+
+## What the numbers said
+
+The benchmark was built **first**, and run on the unchanged Stage 6 code. These are its findings,
+item by item:
+
+| Deferred item       | First measurement                                                                                   | What it meant                                                                   |
+| ------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Durable writes      | ~2,250/s with 1, 16 **or** 64 callers; p50 28 ms with 64 callers                                    | Every write waits for its own fsync, behind everyone else's: build group commit |
+| `open()`            | **8.8 s** for 200,000 records of 100 B (23 MiB, read at 3 MiB/s); 0.4 s for 49 MiB of large records | Slow per **record**, not per byte: a surprise                                   |
+| Compaction          | **21 s** for 44 MiB of small records                                                                | Same cause: one read and one write per record                                   |
+| Hint files          | Would shrink what `open()` reads to ~19% for small records                                          | But bytes weren't the problem: see above                                        |
+| CRC32: ours vs zlib | zlib ~7× faster; ours ~0.65 µs per 128-byte record                                                  | ~4% of an 18 µs read: not worth changing                                        |
+| Verified reads      | The CRC is ~4% of a `get`                                                                           | Keep them                                                                       |
+
+The second and third rows are the lesson of the stage. The plan, from Stage 4, was "start-up
+might be slow because it reads all the **values**: build hint files". The measurement said: a
+log of **large** records (49 MiB) opens in 0.4 s; a log of **small** ones (23 MiB, half the
+size) takes 8.8 s. So the time goes per record, not per byte. Each record cost two `file.read`
+calls, and each call is a round trip through Node's thread pool (about 20 µs). 400,000 calls ×
+20 µs = 8 s. Hint files would have kept one call per entry and fixed nothing. **Measure before
+you optimise** is a cliché because guessing is so often wrong.
+
+## Code walkthrough
+
+| Part   | File                           | Purpose                                                           |
+| ------ | ------------------------------ | ----------------------------------------------------------------- |
+| Bench  | `bench/src/stats.ts`           | Exact percentiles from samples                                    |
+| Bench  | `bench/src/harness.ts`         | The closed-loop load generator                                    |
+| Bench  | `bench/src/machine.ts`         | What the numbers were measured on                                 |
+| Bench  | `bench/src/scenarios.ts`       | Every benchmark: engine, TCP, start-up, compaction, checksums     |
+| Bench  | `bench/src/report.ts`          | Results as Markdown tables                                        |
+| Bench  | `bench/src/main.ts`            | `pnpm bench` and its options                                      |
+| Engine | `engine/src/io.ts`             | Adds `SequentialReader` and `BufferedWriter`: I/O in 1 MiB chunks |
+| Engine | `engine/src/recovery.ts`       | Replays through the chunked reader                                |
+| Engine | `engine/src/compaction.ts`     | Copies through the chunked reader and writer                      |
+| Engine | `engine/src/kv.ts`             | Group commit; commit counters in `stats()`                        |
+| Server | `server/src/histogram.ts`      | The log-bucket latency histogram                                  |
+| Server | `server/src/metrics.ts`        | Counters, gauges and per-command histograms                       |
+| Server | `server/src/commands.ts`       | The `METRICS` command                                             |
+| Server | `server/src/connection.ts`     | Times each command, counts bytes and protocol errors              |
+| Server | `server/src/server.ts`         | Owns the metrics; `server.metrics()`                              |
+| Client | `client/src/client.ts`         | `metrics()`                                                       |
+| CLI    | `cli/src/format.ts`, `help.ts` | `METRICS` pretty-printed and listed in `help`                     |
+
+### Part 1: the benchmark package
+
+```json
+{
+  "name": "@kvdb/bench",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "bench": "node dist/main.js"
+  },
+  "dependencies": {
+    "@kvdb/client": "workspace:*",
+    "@kvdb/engine": "workspace:*",
+    "@kvdb/server": "workspace:*"
+  }
+}
+```
+
+It isn't a library: it has no `exports`, only a `build` and a `bench` script. The root
+`package.json` gains `"bench": "pnpm build && node packages/bench/dist/main.js"`, so
+`pnpm bench` always measures freshly compiled code. The benchmark runs the **compiled**
+JavaScript, never the TypeScript source through a test runner, because that is what production
+runs.
+
+### File 1: `bench/src/stats.ts`
+
+```ts
+/** Latency percentiles, in microseconds. */
+export interface LatencySummary {
+  count: number;
+  mean: number;
+  p50: number;
+  p90: number;
+  p99: number;
+  p999: number;
+  max: number;
+}
+
+/**
+ * The value at percentile `p` (0–100) of `sorted` (ascending), by the nearest-rank method: the
+ * smallest value that at least p% of the samples are less than or equal to. It is always a real
+ * sample, never an average of two.
+ */
+export function percentile(sorted: ArrayLike<number>, p: number): number {
+  if (sorted.length === 0) return Number.NaN;
+  if (p <= 0) return sorted[0]!;
+  const rank = Math.ceil((p / 100) * sorted.length); // 1-based
+  return sorted[Math.min(rank, sorted.length) - 1]!;
+}
+
+/** Summarises latency samples (any order, microseconds). Keeps every sample: exact. */
+export function summarize(samples: Float64Array | number[]): LatencySummary {
+  const sorted = Float64Array.from(samples).sort(); // typed arrays sort numerically
+  let total = 0;
+  for (const value of sorted) total += value;
+  return {
+    count: sorted.length,
+    mean: sorted.length === 0 ? Number.NaN : total / sorted.length,
+    p50: percentile(sorted, 50),
+    p90: percentile(sorted, 90),
+    p99: percentile(sorted, 99),
+    p999: percentile(sorted, 99.9),
+    max: sorted.length === 0 ? Number.NaN : sorted[sorted.length - 1]!,
+  };
+}
+
+/** The median of a few numbers (e.g. throughput across runs). */
+export function median(values: readonly number[]): number {
+  if (values.length === 0) return Number.NaN;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+```
+
+- **Nearest rank.** p99 of 1,000 samples is the 990th smallest. Some tools interpolate between
+  two samples instead, and report a latency that nobody experienced. Nearest rank always returns
+  a real measurement, and the definition fits in one line.
+- **`Float64Array.from(samples).sort()`.** A **typed** array sorts numerically. A plain array's
+  `.sort()` with no comparator sorts as **text**, so `[9, 10, 100]` becomes `[10, 100, 9]`. That
+  is a classic JavaScript bug; a test pins it.
+- The `summarize` test is concept 2 as code: 99 requests at 1 ms and one at 1 s give a mean of
+  10.99 ms, while p50 and p99 are 1 ms and max is 1 s.
+
+### File 2: `bench/src/harness.ts`
+
+```ts
+import { performance } from "node:perf_hooks";
+import { type LatencySummary, summarize } from "./stats.js";
+
+/** One operation. `worker` is which of the concurrent callers runs it; `i` counts its calls. */
+export type Operation = (worker: number, i: number) => Promise<void>;
+
+export interface LoadOptions {
+  /** How many callers run operations at the same time. Each waits for its previous one. */
+  concurrency: number;
+  /** Measured time, in milliseconds. */
+  durationMs: number;
+  /** Time run first and thrown away (JIT warm-up, caches), in milliseconds. */
+  warmupMs: number;
+}
+
+export interface LoadResult {
+  operations: number;
+  seconds: number;
+  opsPerSecond: number;
+  /** Microseconds, from every operation in the measured period. */
+  latency: LatencySummary;
+}
+
+/** Grows like an array, but stores plain doubles: millions of samples without boxing. */
+class Samples {
+  #data = new Float64Array(1 << 16);
+  #length = 0;
+
+  push(value: number): void {
+    if (this.#length === this.#data.length) {
+      const bigger = new Float64Array(this.#data.length * 2);
+      bigger.set(this.#data);
+      this.#data = bigger;
+    }
+    this.#data[this.#length++] = value;
+  }
+
+  values(): Float64Array {
+    return this.#data.subarray(0, this.#length);
+  }
+}
+
+/**
+ * A CLOSED-LOOP load generator: `concurrency` callers, each starting its next operation only when
+ * the previous one has finished. Simple and common, but it under-reports stalls: while the system
+ * is stuck, the callers stop sending (coordinated omission, journal Stage 7 concept 5). Results
+ * should be read as "latency seen by N busy callers", not "latency at a given request rate".
+ */
+export async function runLoad(op: Operation, options: LoadOptions): Promise<LoadResult> {
+  const { concurrency, durationMs, warmupMs } = options;
+  if (!(concurrency >= 1)) throw new RangeError("concurrency must be at least 1");
+
+  // Warm-up: same work, results discarded.
+  await runWorkers(op, concurrency, performance.now() + warmupMs, undefined);
+
+  const samples = new Samples();
+  const start = performance.now();
+  const operations = await runWorkers(op, concurrency, start + durationMs, samples);
+  const seconds = (performance.now() - start) / 1000;
+
+  return {
+    operations,
+    seconds,
+    opsPerSecond: operations / seconds,
+    latency: summarize(samples.values()),
+  };
+}
+
+async function runWorkers(
+  op: Operation,
+  concurrency: number,
+  deadline: number,
+  samples: Samples | undefined,
+): Promise<number> {
+  let operations = 0;
+  const counters = new Array<number>(concurrency).fill(0);
+  const worker = async (id: number): Promise<void> => {
+    // Every caller finishes the operation it started, so the run ends slightly after deadline.
+    while (performance.now() < deadline) {
+      const i = counters[id]!++;
+      const t0 = performance.now();
+      await op(id, i);
+      samples?.push((performance.now() - t0) * 1000); // ms → µs
+      operations++;
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, (_, id) => worker(id)));
+  return operations;
+}
+
+/** Times `fn` once, in milliseconds. For things that happen once, like opening a database. */
+export async function timeOnce(fn: () => Promise<unknown>): Promise<number> {
+  const t0 = performance.now();
+  await fn();
+  return performance.now() - t0;
+}
+```
+
+- **`runLoad`** starts `concurrency` async loops ("workers"). Each one calls `op`, waits for it,
+  and records how long it took, until the deadline. That is a **closed loop**, and the comment at
+  the top says what that means for the results (concept 5). Being honest about the method costs
+  one paragraph.
+- **Warm-up** runs the same loops with no recording first. In the first fraction of a second V8
+  is still compiling the hot functions, the OS is still caching file pages, and TCP is still
+  growing its windows.
+- **`Samples`** stores latencies in a `Float64Array` that doubles when full. Two seconds of a fast
+  scenario is ~100,000 samples. A plain `number[]` would hold the same, but typed arrays keep
+  unboxed doubles in one block, so measuring disturbs the measurement less.
+- **`performance.now()`**, not `Date.now()`: sub-microsecond resolution, and **monotonic**. It
+  never jumps when the system clock is adjusted, and a jump could otherwise produce a negative
+  latency.
+- **The run ends slightly after the deadline:** each worker finishes the operation it started.
+  `seconds` is measured after all workers stop, so throughput stays correct.
+
+### File 3: `bench/src/machine.ts`
+
+```ts
+import os from "node:os";
+
+/** What the numbers were measured on. A benchmark result means nothing without it. */
+export interface MachineInfo {
+  cpu: string;
+  cores: number;
+  memoryGiB: number;
+  os: string;
+  node: string;
+  date: string;
+}
+
+export function describeMachine(): MachineInfo {
+  const cpus = os.cpus();
+  return {
+    cpu: cpus[0]?.model.trim() ?? "unknown",
+    cores: cpus.length,
+    memoryGiB: Math.round(os.totalmem() / 2 ** 30),
+    os: `${os.type()} ${os.release()} (${process.platform}/${process.arch})`,
+    node: process.version,
+    date: new Date().toISOString(),
+  };
+}
+```
+
+A benchmark number without its machine is meaningless: an `fsync` costs 50 µs on one disk and
+5 ms on another. Every report starts with this. (It can't describe the disk; Node has no
+portable way to ask.)
+
+### File 4: `bench/src/scenarios.ts`
+
+```ts
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { crc32 as zlibCrc32 } from "node:zlib";
+import { KVClient } from "@kvdb/client";
+import { KV, type SyncMode, crc32 } from "@kvdb/engine";
+import { KVServer } from "@kvdb/server";
+import { type LoadResult, type Operation, runLoad, timeOnce } from "./harness.js";
+import { type LatencySummary, median } from "./stats.js";
+
+export interface BenchSettings {
+  /** Measured time per run of a load scenario, ms. */
+  durationMs: number;
+  warmupMs: number;
+  /** How many times each scenario runs. The median run is reported, with the spread. */
+  runs: number;
+}
+
+/** Operations per second and latency: for scenarios that put load on the database. */
+export interface LoadScenarioResult {
+  kind: "load";
+  name: string;
+  /** Throughput of every run. */
+  opsPerSecond: number[];
+  /** Latency of the run with the median throughput, µs. */
+  latency: LatencySummary;
+}
+
+/** One number measured several times: start-up time, checksum speed. */
+export interface ValueScenarioResult {
+  kind: "value";
+  name: string;
+  unit: string;
+  values: number[];
+  /** Extra facts worth printing next to the number. */
+  notes: string[];
+}
+
+export type ScenarioResult = LoadScenarioResult | ValueScenarioResult;
+
+export interface Scenario {
+  name: string;
+  group: string;
+  run(settings: BenchSettings): Promise<ScenarioResult>;
+}
+
+const VALUE_SIZE = 100;
+const KEY_COUNT = 10_000;
+
+/** Keys made in advance, so making them isn't part of what is timed. */
+const KEYS = Array.from({ length: KEY_COUNT }, (_, i) => Buffer.from(`key:${i}`));
+/** A different key for each call, spread over workers. */
+const keyFor = (worker: number, i: number): Buffer => KEYS[(worker * 7919 + i) % KEY_COUNT]!;
+
+async function tempDir(): Promise<string> {
+  return mkdtemp(path.join(os.tmpdir(), "kvdb-bench-"));
+}
+
+async function removeDir(dir: string): Promise<void> {
+  await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+}
+
+async function dirBytes(dir: string): Promise<number> {
+  let total = 0;
+  for (const name of await readdir(dir)) total += (await stat(path.join(dir, name))).size;
+  return total;
+}
+
+/** Fills a database with `count` keys of `valueSize` bytes. sync: "none", then closes it. */
+async function fill(
+  dir: string,
+  count: number,
+  valueSize: number,
+  maxSegmentBytes?: number,
+): Promise<void> {
+  const db = await KV.open(
+    dir,
+    maxSegmentBytes ? { sync: "none", maxSegmentBytes } : { sync: "none" },
+  );
+  const value = randomBytes(valueSize);
+  // 64 writes in flight at a time: fast, without holding every promise in memory.
+  for (let i = 0; i < count; i += 64) {
+    const batch: Promise<void>[] = [];
+    for (let j = i; j < Math.min(i + 64, count); j++)
+      batch.push(db.set(Buffer.from(`key:${j}`), value));
+    await Promise.all(batch);
+  }
+  await db.close();
+}
+
+/**
+ * Runs `once` `settings.runs` times; each run gets its own setup and teardown, so one run's
+ * files can't speed up or slow down the next.
+ */
+async function loadScenario(
+  name: string,
+  settings: BenchSettings,
+  concurrency: number,
+  once: (load: (op: Operation) => Promise<LoadResult>) => Promise<LoadResult>,
+): Promise<LoadScenarioResult> {
+  const results: LoadResult[] = [];
+  for (let r = 0; r < settings.runs; r++) {
+    results.push(
+      await once((op) =>
+        runLoad(op, { concurrency, durationMs: settings.durationMs, warmupMs: settings.warmupMs }),
+      ),
+    );
+  }
+  const byThroughput = [...results].sort((a, b) => a.opsPerSecond - b.opsPerSecond);
+  return {
+    kind: "load",
+    name,
+    opsPerSecond: results.map((r) => r.opsPerSecond),
+    latency: byThroughput[Math.floor(byThroughput.length / 2)]!.latency,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine, in-process: no network.
+
+function engineSet(sync: SyncMode, concurrency: number): Scenario {
+  const name = `engine set, sync ${sync}, ${concurrency} caller${concurrency > 1 ? "s" : ""}`;
+  return {
+    name,
+    group: "engine",
+    run: (settings) =>
+      loadScenario(name, settings, concurrency, async (load) => {
+        const dir = await tempDir();
+        const db = await KV.open(dir, { sync });
+        const value = randomBytes(VALUE_SIZE);
+        try {
+          return await load((worker, i) => db.set(keyFor(worker, i), value));
+        } finally {
+          await db.close();
+          await removeDir(dir);
+        }
+      }),
+  };
+}
+
+function engineGet(concurrency: number): Scenario {
+  const name = `engine get, ${concurrency} caller${concurrency > 1 ? "s" : ""}`;
+  return {
+    name,
+    group: "engine",
+    run: (settings) =>
+      loadScenario(name, settings, concurrency, async (load) => {
+        const dir = await tempDir();
+        await fill(dir, KEY_COUNT, VALUE_SIZE);
+        const db = await KV.open(dir);
+        try {
+          return await load(async (worker, i) => {
+            if ((await db.get(keyFor(worker, i))) === undefined) throw new Error("missing key");
+          });
+        } finally {
+          await db.close();
+          await removeDir(dir);
+        }
+      }),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server over TCP on 127.0.0.1: the engine plus protocol, sockets and the event loop.
+
+function tcp(command: "SET" | "GET" | "PING", sync: SyncMode, clients: number): Scenario {
+  const name = `tcp ${command}${command === "SET" ? `, sync ${sync}` : ""}, ${clients} client${clients > 1 ? "s" : ""}`;
+  return {
+    name,
+    group: "server",
+    run: (settings) =>
+      loadScenario(name, settings, clients, async (load) => {
+        const dir = await tempDir();
+        if (command === "GET") await fill(dir, KEY_COUNT, VALUE_SIZE);
+        const db = await KV.open(dir, { sync });
+        const server = await KVServer.start(db, { port: 0 });
+        // One connection per caller, like separate application servers.
+        const conns = await Promise.all(
+          Array.from({ length: clients }, () => KVClient.connect({ port: server.port })),
+        );
+        const value = randomBytes(VALUE_SIZE);
+        try {
+          return await load(async (worker, i) => {
+            const client = conns[worker]!;
+            if (command === "SET") await client.set(keyFor(worker, i), value);
+            else if (command === "GET") await client.get(keyFor(worker, i));
+            else await client.ping();
+          });
+        } finally {
+          await Promise.all(conns.map((c) => c.close()));
+          await server.close();
+          await db.close();
+          await removeDir(dir);
+        }
+      }),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Start-up: how long open() takes to rebuild the index from the log (hint files, ADR-0007).
+
+/** Bytes a hint file would hold per key: key, key length, segment offset and size, CRC. */
+const HINT_OVERHEAD = 2 + 4 + 4 + 4;
+
+function startup(keys: number, valueSize: number): Scenario {
+  const name = `open(): ${keys.toLocaleString("en")} keys × ${valueSize.toLocaleString("en")} B`;
+  return {
+    name,
+    group: "startup",
+    async run(settings) {
+      const dir = await tempDir();
+      try {
+        await fill(dir, keys, valueSize);
+        const bytes = await dirBytes(dir);
+        const times: number[] = [];
+        for (let r = 0; r < settings.runs; r++) {
+          let db: KV | undefined;
+          times.push(await timeOnce(async () => (db = await KV.open(dir))));
+          await db!.close();
+        }
+        let keyBytes = 0;
+        for (let j = 0; j < keys; j++) keyBytes += `key:${j}`.length; // the keys fill() wrote
+        const hintBytes = keyBytes + keys * HINT_OVERHEAD;
+        const mib = (n: number): string => `${(n / 2 ** 20).toFixed(1)} MiB`;
+        return {
+          kind: "value",
+          name,
+          unit: "ms",
+          values: times,
+          notes: [
+            `log size ${mib(bytes)}, read at ${(bytes / 2 ** 20 / (median(times) / 1000)).toFixed(0)} MiB/s`,
+            `a hint file would be about ${mib(hintBytes)} (${((hintBytes / bytes) * 100).toFixed(0)}% of the log)`,
+          ],
+        };
+      } finally {
+        await removeDir(dir);
+      }
+    },
+  };
+}
+
+/**
+ * Compaction of a log where every key was written twice: half the records are dead. Small
+ * segments, so there are many files to merge.
+ */
+function compaction(keys: number): Scenario {
+  const name = `compact(): ${keys.toLocaleString("en")} keys written twice × ${VALUE_SIZE} B`;
+  return {
+    name,
+    group: "startup",
+    async run(settings) {
+      const times: number[] = [];
+      let before = 0;
+      let after = 0;
+      for (let r = 0; r < settings.runs; r++) {
+        const dir = await tempDir();
+        try {
+          await fill(dir, keys, VALUE_SIZE, 4 * 2 ** 20);
+          await fill(dir, keys, VALUE_SIZE, 4 * 2 ** 20); // overwrite every key
+          const db = await KV.open(dir, { maxSegmentBytes: 4 * 2 ** 20 });
+          times.push(
+            await timeOnce(
+              async () => ({ bytesBefore: before, bytesAfter: after } = await db.compact()),
+            ),
+          );
+          await db.close();
+        } finally {
+          await removeDir(dir);
+        }
+      }
+      const mib = (n: number): string => `${(n / 2 ** 20).toFixed(1)} MiB`;
+      return {
+        kind: "value",
+        name,
+        unit: "ms",
+        values: times,
+        notes: [`${mib(before)} → ${mib(after)}`],
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checksums: our table-based CRC32 against Node's built-in one (zlib, native code).
+
+/** Where checksum results go, so the work that produced them can't be optimised away. */
+export let blackhole = 0;
+
+function checksum(which: "ours" | "zlib", size: number): Scenario {
+  const label = size >= 2 ** 20 ? `${size / 2 ** 20} MiB` : `${size} B`;
+  const name = `crc32 ${which}, ${label} buffers`;
+  const fn = which === "ours" ? (b: Buffer) => crc32(b) : (b: Buffer) => zlibCrc32(b);
+  return {
+    name,
+    group: "checksum",
+    async run(settings) {
+      const data = randomBytes(size);
+      const values: number[] = [];
+      let sink = 0;
+      for (let r = 0; r < settings.runs; r++) {
+        const warmEnd = performance.now() + Math.min(settings.warmupMs, 200);
+        while (performance.now() < warmEnd) sink ^= fn(data);
+        const end = performance.now() + Math.min(settings.durationMs, 1000);
+        const t0 = performance.now();
+        let calls = 0;
+        while (performance.now() < end) {
+          for (let k = 0; k < 100; k++) sink ^= fn(data);
+          calls += 100;
+        }
+        const seconds = (performance.now() - t0) / 1000;
+        values.push((calls * size) / 2 ** 20 / seconds);
+      }
+      blackhole ^= sink; // the results escape, so the compiler can't skip the calls
+      const nsPerBuffer = (size / (median(values) * 2 ** 20)) * 1e9;
+      return {
+        kind: "value",
+        name,
+        unit: "MiB/s",
+        values,
+        notes: [`${Math.round(nsPerBuffer).toLocaleString("en")} ns per buffer`],
+      };
+    },
+  };
+}
+
+/** Every scenario, in the order they run and are printed. */
+export const SCENARIOS: readonly Scenario[] = [
+  engineSet("none", 1),
+  engineSet("always", 1),
+  engineSet("always", 16),
+  engineSet("always", 64),
+  engineGet(1),
+  engineGet(16),
+  tcp("PING", "none", 1),
+  tcp("SET", "none", 1),
+  tcp("SET", "none", 16),
+  tcp("GET", "none", 16),
+  tcp("SET", "always", 16),
+  startup(200_000, 100),
+  startup(5_000, 10_240),
+  compaction(200_000),
+  checksum("ours", 128),
+  checksum("zlib", 128),
+  checksum("ours", 2 ** 20),
+  checksum("zlib", 2 ** 20),
+];
+```
+
+**Fairness, scenario by scenario.**
+
+- **Keys are made in advance** (`KEYS`), so the measurement doesn't include `Buffer.from`.
+  `keyFor` spreads callers over different keys.
+- **A fresh database for each run** (`loadScenario` → `once`), deleted afterwards. A second run
+  on the first run's files would start with a bigger log and different OS caches.
+- **The median run** is reported, with the spread. A single run can be lucky or unlucky.
+- **`fill`** writes with `sync: "none"` and 64 writes in flight. Preparing data isn't what's being
+  measured, so it should be fast.
+- **TCP scenarios** use one connection per caller, like separate application servers. The client
+  and server share **one process**, so they compete for one thread. The report says so, and it
+  turned out to matter (see "What building it taught us").
+- **Start-up** writes the data once and opens it `runs` times. Its notes compute the log's read
+  speed, and what a hint file would weigh. That second note is what settled the hint-file
+  question.
+- **Compaction** writes every key twice, so half the records are dead, with 4 MiB segments so
+  there are several files to merge.
+- **Checksums** run synchronous loops; there's nothing to await. `blackhole` gets the results:
+  a JIT compiler may skip work whose result is never used (**dead-code elimination**), and a
+  benchmark of skipped work measures nothing. Writing the result to a module variable makes it
+  observable, so it can't be skipped.
+
+### File 5: `bench/src/report.ts`
+
+```ts
+import type { MachineInfo } from "./machine.js";
+import type { BenchSettings, ScenarioResult } from "./scenarios.js";
+import { median } from "./stats.js";
+
+/** 12345.6 → "12,346"; small numbers keep a decimal: 3.21 → "3.2". */
+export function formatNumber(n: number): string {
+  if (!Number.isFinite(n)) return "–";
+  return n >= 100
+    ? Math.round(n).toLocaleString("en")
+    : n.toLocaleString("en", { maximumFractionDigits: 1 });
+}
+
+/** "12,000 (11,800–12,300)": the median, then the spread across runs. */
+function withSpread(values: readonly number[]): string {
+  const mid = formatNumber(median(values));
+  if (values.length < 2) return mid;
+  return `${mid} (${formatNumber(Math.min(...values))}–${formatNumber(Math.max(...values))})`;
+}
+
+function table(header: string[], rows: string[][]): string {
+  const line = (cells: string[]): string => `| ${cells.join(" | ")} |`;
+  return [line(header), line(header.map(() => "---")), ...rows.map(line)].join("\n");
+}
+
+/** The whole report, as Markdown: readable in a terminal and pasteable into the docs. */
+export function renderReport(
+  machine: MachineInfo,
+  settings: BenchSettings,
+  results: readonly ScenarioResult[],
+): string {
+  const load = results.filter((r) => r.kind === "load");
+  const values = results.filter((r) => r.kind === "value");
+  const parts = [
+    "## Machine",
+    "",
+    `${machine.cpu}, ${machine.cores} logical cores, ${machine.memoryGiB} GiB RAM; ${machine.os}; Node ${machine.node}; ${machine.date.slice(0, 10)}.`,
+    "",
+    `${settings.runs} run(s) per scenario; load scenarios: ${settings.warmupMs} ms warm-up, ${settings.durationMs} ms measured.`,
+    "Load is closed-loop (each caller waits for its reply before sending again). 100-byte values, 10,000 keys.",
+  ];
+  if (load.length > 0) {
+    parts.push(
+      "",
+      "## Throughput and latency",
+      "",
+      "Throughput is the median run (slowest–fastest run). Latency in µs, from the median run.",
+      "",
+      table(
+        ["Scenario", "ops/s", "p50", "p90", "p99", "p99.9", "max"],
+        load.map((r) => [
+          r.name,
+          withSpread(r.opsPerSecond),
+          formatNumber(r.latency.p50),
+          formatNumber(r.latency.p90),
+          formatNumber(r.latency.p99),
+          formatNumber(r.latency.p999),
+          formatNumber(r.latency.max),
+        ]),
+      ),
+    );
+  }
+  if (values.length > 0) {
+    parts.push(
+      "",
+      "## Measurements",
+      "",
+      table(
+        ["Scenario", "Result", "Notes"],
+        values.map((r) => [r.name, `${withSpread(r.values)} ${r.unit}`, r.notes.join("; ")]),
+      ),
+    );
+  }
+  return parts.join("\n") + "\n";
+}
+```
+
+The report is Markdown: readable in a terminal, and it pastes straight into
+`docs/benchmarks/RESULTS.md`. It always states the method (runs, warm-up, duration,
+closed-loop), not just the numbers.
+
+### File 6: `bench/src/main.ts`
+
+```ts
+#!/usr/bin/env node
+// Runs the benchmarks: pnpm bench [--quick] [--only engine,tcp] [--runs 3] [--duration 2000]
+//   [--json results.json] [--markdown results.md]
+import { writeFile } from "node:fs/promises";
+import { parseArgs } from "node:util";
+import { describeMachine } from "./machine.js";
+import { renderReport } from "./report.js";
+import { type BenchSettings, SCENARIOS, type ScenarioResult } from "./scenarios.js";
+
+// `pnpm bench -- --quick` passes the "--" on: skip it.
+const argv = process.argv.slice(2);
+if (argv[0] === "--") argv.shift();
+
+const { values } = parseArgs({
+  args: argv,
+  options: {
+    quick: { type: "boolean", default: false },
+    only: { type: "string" },
+    runs: { type: "string" },
+    duration: { type: "string" },
+    json: { type: "string" },
+    markdown: { type: "string" },
+  },
+});
+
+const positiveInt = (name: string, text: string | undefined, fallback: number): number => {
+  if (text === undefined) return fallback;
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`--${name} must be a positive integer`);
+  return n;
+};
+
+const settings: BenchSettings = {
+  runs: positiveInt("runs", values.runs, values.quick ? 1 : 3),
+  durationMs: positiveInt("duration", values.duration, values.quick ? 500 : 2000),
+  warmupMs: values.quick ? 200 : 500,
+};
+
+// --only engine,tcp: scenarios whose name or group contains any of the words.
+const filters = values.only?.split(",").map((f) => f.trim().toLowerCase()) ?? [];
+const chosen = SCENARIOS.filter(
+  (s) => filters.length === 0 || filters.some((f) => s.name.includes(f) || s.group.includes(f)),
+);
+if (chosen.length === 0) throw new Error(`no scenario matches --only ${values.only}`);
+
+const machine = describeMachine();
+const results: ScenarioResult[] = [];
+for (const scenario of chosen) {
+  process.stderr.write(`running: ${scenario.name}\n`);
+  results.push(await scenario.run(settings));
+}
+
+const report = renderReport(machine, settings, results);
+process.stdout.write(`\n${report}`);
+if (values.markdown) await writeFile(values.markdown, report);
+if (values.json) {
+  await writeFile(values.json, `${JSON.stringify({ machine, settings, results }, null, 2)}\n`);
+}
+```
+
+- `--quick` (1 run of 0.5 s) for a fast look; the default (3 runs of 2 s) for numbers you
+  publish.
+- `--only engine,open` picks scenarios by name or group.
+- Progress goes to **stderr** and the report to **stdout**, so
+  `pnpm bench > results.md` captures only the report. This is the same stdout/stderr rule as
+  the CLI (Stage 6).
+- Skipping a leading `--`: `pnpm bench -- --quick` passes the `--` through to the program, and
+  `parseArgs` rejects it as an unexpected argument. Running the README's own example found that.
+
+### Part 2: the engine
+
+### File 7: `engine/src/io.ts`
+
+```ts
+import { CorruptionError } from "./errors.js";
+import { open, type FileHandle } from "node:fs/promises";
+
+/** Fills `target` with bytes from `file`, starting at `position`. Keeps reading until full. */
+
+export async function readExactly(
+  file: FileHandle,
+  target: Buffer,
+  position: number,
+): Promise<void> {
+  let done = 0;
+  while (done < target.length) {
+    const { bytesRead } = await file.read(target, done, target.length - done, position + done);
+    if (bytesRead === 0) {
+      throw new CorruptionError(`unexpected end of file at offset ${position + done}`);
+    }
+    done += bytesRead;
+  }
+}
+/** Writes all of `data` to the end of `file` (opened in append mode). Keeps writing until done. */
+export async function writeAll(file: FileHandle, data: Buffer): Promise<void> {
+  let done = 0;
+  while (done < data.length) {
+    const { bytesWritten } = await file.write(data, done, data.length - done);
+    done += bytesWritten;
+  }
+}
+
+/** True if every byte of `file` from `start` up to `end` is zero (also true when start >= end). */
+export async function isZeroRange(file: FileHandle, start: number, end: number): Promise<boolean> {
+  const chunk = Buffer.alloc(64 * 1024);
+  for (let position = start; position < end; position += chunk.length) {
+    const length = Math.min(chunk.length, end - position);
+    const view = chunk.subarray(0, length);
+    await readExactly(file, view, position);
+    if (view.some((byte) => byte !== 0)) return false;
+  }
+  return true;
+}
+
+/**
+ * Makes a newly created file's name durable by fsyncing its directory.
+ * Windows can't open a directory for fsync (and NTFS journals file creation), so skip it there.
+ */
+export async function fsyncDirectory(dir: string): Promise<void> {
+  if (process.platform === "win32") return;
+  const handle = await open(dir, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/** How much a SequentialReader or BufferedWriter moves per system call. */
+export const CHUNK_SIZE = 1024 * 1024;
+
+/**
+ * Reads a file front to back in large chunks, handing out small pieces from memory.
+ *
+ * Every `file.read` is a round trip through Node's thread pool, roughly 10–20 µs whatever its
+ * size. Reading a 120-byte record with two reads (header, then body) made opening 200,000 small
+ * records take 7 seconds (Stage 7 benchmarks); one read per 1 MiB makes it a fraction of that.
+ */
+export class SequentialReader {
+  readonly #file: FileHandle;
+  readonly #fileSize: number;
+  /** The bytes currently held, and the file offset of their first byte. */
+  #chunk = Buffer.alloc(0);
+  #chunkStart = 0;
+
+  constructor(file: FileHandle, fileSize: number) {
+    this.#file = file;
+    this.#fileSize = fileSize;
+  }
+
+  /**
+   * Returns `length` bytes starting at `offset`, which must lie inside the file. Offsets may skip
+   * forward but should not go back (going back works, but rereads).
+   *
+   * The result is a view into a chunk that later calls stop using but never overwrite, so it
+   * stays valid; copy what you keep, or the whole 1 MiB chunk stays in memory with it.
+   */
+  async read(offset: number, length: number): Promise<Buffer> {
+    if (offset < 0 || offset + length > this.#fileSize) {
+      throw new RangeError(`read of ${length} bytes at ${offset} is outside the file`);
+    }
+    const start = offset - this.#chunkStart;
+    if (start >= 0 && start + length <= this.#chunk.length) {
+      return this.#chunk.subarray(start, start + length);
+    }
+    // A new chunk from `offset`: at least CHUNK_SIZE (or the whole record if it is bigger), but
+    // never past the end of the file.
+    const size = Math.min(Math.max(CHUNK_SIZE, length), this.#fileSize - offset);
+    const chunk = Buffer.allocUnsafe(size); // every byte is filled by readExactly
+    await readExactly(this.#file, chunk, offset);
+    this.#chunk = chunk;
+    this.#chunkStart = offset;
+    return chunk.subarray(0, length);
+  }
+}
+
+/**
+ * Collects small writes in memory and writes them to the end of `file` in large chunks. Call
+ * `flush()` before relying on the data (or before fsync).
+ */
+export class BufferedWriter {
+  readonly #file: FileHandle;
+  #parts: Buffer[] = [];
+  #buffered = 0;
+
+  constructor(file: FileHandle) {
+    this.#file = file;
+  }
+
+  async write(data: Buffer): Promise<void> {
+    this.#parts.push(data);
+    this.#buffered += data.length;
+    if (this.#buffered >= CHUNK_SIZE) await this.flush();
+  }
+
+  async flush(): Promise<void> {
+    if (this.#buffered === 0) return;
+    const data = this.#parts.length === 1 ? this.#parts[0]! : Buffer.concat(this.#parts);
+    this.#parts = [];
+    this.#buffered = 0;
+    await writeAll(this.#file, data);
+  }
+}
+```
+
+**`SequentialReader`.** Recovery and compaction read a file **front to back**. Instead of asking
+the OS for each 120-byte record, the reader asks for 1 MiB at once and hands out views into it:
+
+- **Hit:** the requested range lies inside the current chunk. Return a `subarray`, a view with no
+  copy and no system call. That is about 8,000 records per chunk.
+- **Miss:** read a new chunk **starting at the requested offset**. A record that straddles the
+  old chunk's end is simply read again at the start of the new chunk, so no special
+  "straddling" code exists.
+- **A record bigger than a chunk** (up to 1 MiB of value plus header) gets a chunk exactly its
+  size: `Math.max(CHUNK_SIZE, length)`.
+- **Never past the file's end:** `Math.min(…, fileSize - offset)`. Callers check that a record
+  fits before asking (`readStep` does), and `read` throws `RangeError` otherwise.
+- **Views stay valid.** A new chunk is a **new** Buffer; the old one is never overwritten. So a
+  view handed out earlier still shows the right bytes. That matters because compaction's
+  writer holds views until it flushes. The cost: a kept view keeps its whole 1 MiB chunk
+  alive. Recovery's callers copy the key into a string (`mapKey`) and keep nothing.
+- **`Buffer.allocUnsafe`** skips zero-filling, because `readExactly` overwrites every byte. That
+  saves 1 MiB of memset per chunk.
+
+**`BufferedWriter`.** It collects small writes into a list, and when 1 MiB has accumulated,
+joins them and writes once. The caller **must** call `flush()` at the end, and before `fsync`:
+data still in the buffer is in the program's memory, not even in the OS's. A mutation test
+removes that `flush()`, and the compaction tests catch it.
+
+**Why the chunk size is 1 MiB.** Large enough that the ~20 µs per call is negligible (about 2%
+at ~100 MiB/s), and small enough not to matter for memory. Going to 8 MiB would gain almost
+nothing.
+
+### File 8: `engine/src/recovery.ts`
+
+```ts
+import type { FileHandle } from "node:fs/promises";
+import { CorruptionError } from "./errors.js";
+import { SequentialReader, isZeroRange } from "./io.js";
+import { HEADER_SIZE, type RecordType, decodeHeader, expectedCrc } from "./record.js";
+
+/** One valid record found while replaying a segment. */
+export interface LogRecord {
+  type: RecordType;
+  /** A view into a shared read buffer (SequentialReader). Copy it if you keep it. */
+  key: Buffer;
+  /** Where the record starts. */
+  offset: number;
+  valueOffset: number;
+  valueSize: number;
+  /** The whole record, header included. */
+  size: number;
+}
+
+export interface ReplayResult {
+  /** Where the last good record ends. Everything from here on must be cut off. */
+  validEnd: number;
+  /** The file's size before recovery. */
+  fileSize: number;
+}
+
+/** What was found at one offset of the log. */
+type Step =
+  { kind: "record"; record: LogRecord } | { kind: "damaged"; reason: string; restStartsAt: number };
+
+/**
+ * Reads one segment from start to end and calls `onRecord` for every valid record, in order
+ * (ADR-0006). A damaged record at the end of the file is a torn write from a crash: replay
+ * stops there and reports `validEnd`, so the caller can truncate. A damaged record followed by
+ * real data means acknowledged data was damaged: that is reported as CorruptionError.
+ */
+export async function replaySegment(
+  file: FileHandle,
+  onRecord: (record: LogRecord) => void,
+): Promise<ReplayResult> {
+  const { size } = await file.stat();
+  // Reads 1 MiB at a time: one system call per record made opening a large log very slow.
+  const reader = new SequentialReader(file, size);
+  let offset = 0;
+
+  while (offset < size) {
+    const step = await readStep(reader, offset, size);
+
+    if (step.kind === "damaged") {
+      // Torn tail only if nothing but zero bytes (or nothing at all) follows the damage.
+      if (await isZeroRange(file, step.restStartsAt, size)) {
+        return { validEnd: offset, fileSize: size };
+      }
+      throw new CorruptionError(`${step.reason} at offset ${offset}, followed by more data`);
+    }
+
+    onRecord(step.record);
+    offset += step.record.size;
+  }
+  return { validEnd: size, fileSize: size };
+}
+
+/** Reads the record at `offset`, or describes how it is damaged. */
+async function readStep(reader: SequentialReader, offset: number, size: number): Promise<Step> {
+  if (size - offset < HEADER_SIZE) {
+    return { kind: "damaged", reason: "truncated header", restStartsAt: size };
+  }
+  const header = await reader.read(offset, HEADER_SIZE);
+
+  let decoded;
+  try {
+    decoded = decodeHeader(header, offset);
+  } catch (err) {
+    if (!(err instanceof CorruptionError)) throw err;
+    // The header itself is garbage, so we can't know where this record ends:
+    // the whole rest of the file, from this offset, must be zeros.
+    return { kind: "damaged", reason: "impossible header", restStartsAt: offset };
+  }
+
+  const { crc, type, keyLength, valueLength } = decoded;
+  const recordSize = HEADER_SIZE + keyLength + valueLength;
+  if (offset + recordSize > size) {
+    return { kind: "damaged", reason: "truncated record", restStartsAt: size };
+  }
+
+  const body = await reader.read(offset + HEADER_SIZE, keyLength + valueLength);
+  if (expectedCrc(header, body) !== crc) {
+    return { kind: "damaged", reason: "checksum mismatch", restStartsAt: offset + recordSize };
+  }
+
+  return {
+    kind: "record",
+    record: {
+      type,
+      key: body.subarray(0, keyLength),
+      offset,
+      valueOffset: offset + HEADER_SIZE + keyLength,
+      valueSize: valueLength,
+      size: recordSize,
+    },
+  };
+}
+```
+
+The **logic is unchanged** from Stage 3, which is why every recovery and crash test still passes
+untouched:
+
+- the torn-tail rules;
+- "damage followed by real data is corruption";
+- checking the checksum.
+
+Only the source of bytes changed: `readStep` asks the reader instead of calling `readExactly`
+twice. The header and body are now views, not fresh Buffers. That's safe because `LogRecord.key`
+was already documented as "copy it if you keep it", and both callers (`open` and compaction)
+copy the key into a string. `isZeroRange` still reads on its own; it only runs once, after
+damage is found.
+
+### File 9: `engine/src/compaction.ts`
+
+```ts
+import { open as openFile, rm } from "node:fs/promises";
+import { CorruptionError } from "./errors.js";
+import { BufferedWriter, SequentialReader } from "./io.js";
+import { type IndexEntry, type KeyDir, mapKey } from "./keydir.js";
+import { RecordType, decodeRecord } from "./record.js";
+import { replaySegment } from "./recovery.js";
+import type { Segment } from "./segments.js";
+
+/** The last record of one key found in the input segments. */
+interface Latest {
+  segment: Segment;
+  type: RecordType;
+  offset: number;
+  size: number;
+  valueOffset: number;
+  /** True if an input segment OLDER than this record's segment also holds the key. */
+  olderCopy: boolean;
+}
+
+/** A value that compaction copied: the index entry it replaces, and the entry replacing it. */
+export interface Move {
+  key: string;
+  from: IndexEntry;
+  to: IndexEntry;
+}
+
+export interface CompactedFile {
+  /** The entries to swap into the index, if their keys did not change meanwhile. */
+  moves: Move[];
+  /** The size of the new file. */
+  size: number;
+}
+
+/**
+ * Step 1 of compaction (ADR-0007): copies what must survive from `inputs` (immutable segments,
+ * oldest first) into a new file at `tempPath`, and fsyncs it. The new file will be renamed over
+ * the newest input, so it gets that input's id, `outputId`.
+ *
+ * It runs alongside reads and writes: it only reads immutable files, and it never changes the
+ * index. It returns the index changes for the swap to apply later.
+ */
+export async function writeCompacted(
+  inputs: readonly Segment[],
+  index: KeyDir,
+  outputId: number,
+  tempPath: string,
+): Promise<CompactedFile> {
+  const latest = await findLatestRecords(inputs);
+  // Copy in file order: the input files are read front to back, and the output keeps that order.
+  const records = [...latest].sort(
+    ([, a], [, b]) => a.segment.id - b.segment.id || a.offset - b.offset,
+  );
+
+  const output = await openFile(tempPath, "w");
+  try {
+    // Records are visited in file order, so each input can be read front to back in large
+    // chunks, and the output written in large chunks: two system calls per MiB, not per record.
+    const readers = new Map(inputs.map((s) => [s.id, new SequentialReader(s.file, s.size)]));
+    const writer = new BufferedWriter(output);
+    const moves: Move[] = [];
+    let size = 0;
+    for (const [key, record] of records) {
+      let move: Move | undefined;
+      if (record.type === RecordType.Set) {
+        const entry = index.get(key);
+        // Overwritten or deleted since (by a write to a newer segment): no need to copy it.
+        if (entry?.segment !== record.segment.id || entry.valueOffset !== record.valueOffset) {
+          continue;
+        }
+        const to = {
+          segment: outputId,
+          valueOffset: size + (record.valueOffset - record.offset),
+          valueSize: entry.valueSize,
+        };
+        move = { key, from: entry, to };
+      } else if (!record.olderCopy) {
+        // A tombstone with no older copy of its key left to hide: drop it.
+        continue;
+      }
+      // Otherwise keep the tombstone. Its key has an older copy in an input that may survive
+      // a crash during step 3, and without the tombstone, the deleted key would come back.
+
+      const bytes = await readers.get(record.segment.id)!.read(record.offset, record.size);
+      decodeRecord(bytes, record.offset); // verify the checksum: never copy damaged data
+      await writer.write(bytes);
+      if (move) moves.push(move);
+      size += record.size;
+    }
+    await writer.flush();
+    await output.sync(); // the new file must be durable BEFORE it replaces anything
+    await output.close();
+    return { moves, size };
+  } catch (err) {
+    await output.close().catch(() => undefined);
+    await rm(tempPath, { force: true });
+    throw err;
+  }
+}
+
+/** Reads every input and finds the last record of each key. */
+async function findLatestRecords(inputs: readonly Segment[]): Promise<Map<string, Latest>> {
+  const latest = new Map<string, Latest>();
+  for (const segment of inputs) {
+    const { validEnd, fileSize } = await replaySegment(segment.file, (record) => {
+      const key = mapKey(record.key); // a string copy: don't keep the record's Buffer alive
+      const previous = latest.get(key);
+      latest.set(key, {
+        segment,
+        type: record.type,
+        offset: record.offset,
+        size: record.size,
+        valueOffset: record.valueOffset,
+        olderCopy:
+          previous !== undefined && (previous.segment.id < segment.id || previous.olderCopy),
+      });
+    });
+    if (validEnd !== fileSize) {
+      throw new CorruptionError(`segment ${segment.id} is damaged at offset ${validEnd}`);
+    }
+  }
+  return latest;
+}
+```
+
+- **Reading.** `records` is sorted by segment, then offset, so each input file is visited front
+  to back. That is exactly what a `SequentialReader` needs. Skipping dead records is a forward
+  jump, which the reader handles: the next live record is usually in the same chunk.
+- **Writing.** `writer.write(bytes)` instead of `writeAll` per record, and `writer.flush()`
+  before `output.sync()`. The order "everything written, then fsync, then rename" from Stage 4 is
+  unchanged.
+- **Verification is unchanged:** every copied record's checksum is still checked
+  (`decodeRecord`) before it's written.
+
+### File 10: `engine/src/kv.ts`
+
+```ts
+import { mkdir, open as openFile, rename, rm, unlink } from "node:fs/promises";
+import path from "node:path";
+import { type CompactedFile, writeCompacted } from "./compaction.js";
+import { CorruptionError, DatabaseClosedError, StorageError } from "./errors.js";
+import { fsyncDirectory, readExactly, writeAll } from "./io.js";
+import { type IndexEntry, type KeyDir, mapKey } from "./keydir.js";
+import { validateKey, validateValue } from "./limits.js";
+import { HEADER_SIZE, RecordType, decodeRecord, encodeRecord } from "./record.js";
+import { replaySegment } from "./recovery.js";
+import {
+  COMPACTION_TEMP_FILE,
+  type Segment,
+  createSegment,
+  listSegmentIds,
+  openSegment,
+  segmentFileName,
+} from "./segments.js";
+
+const DEFAULT_MAX_SEGMENT_BYTES = 64 * 1024 * 1024;
+/** Group commit writes at most about this much per batch; the rest waits for the next one. */
+const MAX_BATCH_BYTES = 4 * 1024 * 1024;
+
+/** A set or delete waiting for the next group commit. */
+interface PendingWrite {
+  kind: "set" | "delete";
+  /** The key, as an index key. */
+  k: string;
+  /** The encoded record: the value for a set, a tombstone for a delete. */
+  record: Buffer;
+  /** For a set: where the value starts inside `record`, and its size. */
+  valueStart: number;
+  valueSize: number;
+  /** A set resolves with true; a delete with whether the key existed. */
+  resolve(result: boolean): void;
+  reject(error: unknown): void;
+}
+
+export type SyncMode = "always" | "none";
+
+export interface KVOptions {
+  /** "always" (default): fsync before each write resolves. "none": let the OS decide. */
+  sync?: SyncMode;
+  /** Start a new segment file when the active one would grow past this. Default 64 MiB. */
+  maxSegmentBytes?: number;
+}
+
+/** What `open()` had to repair after a crash. */
+export interface RecoveryReport {
+  /** Bytes of torn tail cut off the end of the newest segment (0 after a clean shutdown). */
+  truncatedBytes: number;
+}
+
+export interface SegmentStats {
+  id: number;
+  /** The file's size. */
+  bytes: number;
+  /** Bytes of records the index still points at. The rest is dead: overwritten or deleted. */
+  liveBytes: number;
+  /** True for the segment that writes go to. Compaction leaves it alone. */
+  active: boolean;
+}
+
+export interface CommitStats {
+  /** Group commits that wrote something, since open (each one write call and at most one fsync). */
+  batches: number;
+  /** Sets and deletes they wrote. writes / batches is the average batch size. */
+  writes: number;
+}
+
+export interface KVStats {
+  keys: number;
+  totalBytes: number;
+  liveBytes: number;
+  /** Oldest first. */
+  segments: SegmentStats[];
+  commits: CommitStats;
+}
+
+export interface CompactionResult {
+  /** How many segment files were merged (0 if there was nothing to compact). */
+  segmentsCompacted: number;
+  bytesBefore: number;
+  bytesAfter: number;
+}
+
+export class KV {
+  readonly #dir: string;
+  readonly #sync: SyncMode;
+  readonly #maxSegmentBytes: number;
+  readonly #index: KeyDir;
+  readonly #recovery: RecoveryReport;
+  /** Every open segment by id, oldest first. */
+  readonly #segments: Map<number, Segment>;
+  /** The newest segment: the only one written to. */
+  #active: Segment;
+  /** Tasks that change the files (group commits, compaction swaps) run one at a time. */
+  #queue: Promise<unknown> = Promise.resolve();
+  /** Writes waiting for the next group commit, in call order. */
+  #pending: PendingWrite[] = [];
+  /** True while a group commit is queued but hasn't taken its batch yet. */
+  #flushQueued = false;
+  readonly #commits: CommitStats = { batches: 0, writes: 0 };
+  /** Compactions run one at a time too. */
+  #compaction: Promise<unknown> = Promise.resolve();
+  /** Reads in progress. Compaction waits for them before it closes the files they read. */
+  readonly #reads = new Set<Promise<unknown>>();
+  /** Set when a write, fsync or compaction swap fails. After that, every write is refused. */
+  #failure: StorageError | undefined;
+  #closed = false;
+
+  private constructor(
+    dir: string,
+    options: { sync: SyncMode; maxSegmentBytes: number },
+    index: KeyDir,
+    segments: Segment[],
+    recovery: RecoveryReport,
+  ) {
+    this.#dir = dir;
+    this.#sync = options.sync;
+    this.#maxSegmentBytes = options.maxSegmentBytes;
+    this.#index = index;
+    this.#segments = new Map(segments.map((segment) => [segment.id, segment]));
+    this.#active = segments[segments.length - 1]!; // open() always passes at least one
+    this.#recovery = recovery;
+  }
+
+  /**
+   * Opens the database in `dir` (creating it if needed): deletes what a crashed compaction left
+   * behind, replays every segment oldest first, and repairs a torn tail on the newest one.
+   */
+  static async open(dir: string, options: KVOptions = {}): Promise<KV> {
+    const sync = options.sync ?? "always";
+    const maxSegmentBytes = options.maxSegmentBytes ?? DEFAULT_MAX_SEGMENT_BYTES;
+    if (!Number.isSafeInteger(maxSegmentBytes) || maxSegmentBytes < 1) {
+      throw new RangeError(`maxSegmentBytes must be a positive integer, got ${maxSegmentBytes}`);
+    }
+
+    await mkdir(dir, { recursive: true });
+    // A compaction that crashed before its rename: the old segments are all still there.
+    await rm(path.join(dir, COMPACTION_TEMP_FILE), { force: true });
+
+    const ids = await listSegmentIds(dir);
+    const segments: Segment[] = [];
+    try {
+      if (ids.length === 0) {
+        segments.push(await createSegment(dir, 1));
+      } else {
+        const newestId = ids[ids.length - 1];
+        for (const id of ids) segments.push(await openSegment(dir, id, id === newestId));
+      }
+
+      const index: KeyDir = new Map();
+      let truncatedBytes = 0;
+      for (const segment of segments) {
+        // Oldest first, so a newer record of a key replaces an older one.
+        const { validEnd, fileSize } = await replaySegment(segment.file, (record) => {
+          const k = mapKey(record.key);
+          if (record.type === RecordType.Set) {
+            index.set(k, {
+              segment: segment.id,
+              valueOffset: record.valueOffset,
+              valueSize: record.valueSize,
+            });
+          } else {
+            index.delete(k);
+          }
+        });
+
+        if (validEnd < fileSize) {
+          // Only the newest segment can have a torn tail: a segment is fsynced before the
+          // next one is created. Damage anywhere else is damage to acknowledged data.
+          if (segment !== segments[segments.length - 1]) {
+            throw new CorruptionError(
+              `${segmentFileName(segment.id)} is damaged at offset ${validEnd}, but it is not the newest segment`,
+            );
+          }
+          // Cut the torn tail off and make the cut durable BEFORE any new write is appended.
+          await truncateDurably(path.join(dir, segmentFileName(segment.id)), validEnd);
+          truncatedBytes = fileSize - validEnd;
+        }
+        segment.size = validEnd;
+      }
+      return new KV(dir, { sync, maxSegmentBytes }, index, segments, { truncatedBytes });
+    } catch (err) {
+      // Don't leak open files if opening fails.
+      await Promise.allSettled(segments.map((segment) => segment.file.close()));
+      throw err;
+    }
+  }
+
+  get dir(): string {
+    return this.#dir;
+  }
+
+  /** What `open()` repaired. */
+  get recovery(): RecoveryReport {
+    return { ...this.#recovery };
+  }
+
+  async get(key: Buffer): Promise<Buffer | undefined> {
+    this.#ensureOpen();
+    validateKey(key);
+    const k = mapKey(key);
+    const entry = this.#index.get(k);
+    if (entry === undefined) return undefined;
+    const segment = this.#segments.get(entry.segment);
+    if (segment === undefined) {
+      throw new CorruptionError(`index points at missing segment ${entry.segment}`);
+    }
+
+    // The entry and the file are looked up together, with no await in between, and the read is
+    // registered before the first await, so compaction can't close the file under it.
+    const read = readValue(segment, entry, k);
+    this.#reads.add(read);
+    try {
+      return await read;
+    } finally {
+      this.#reads.delete(read);
+    }
+  }
+
+  async set(key: Buffer, value: Buffer): Promise<void> {
+    this.#ensureOpen();
+    validateKey(key);
+    validateValue(value);
+    // Take everything we need from the caller's Buffers NOW, before any await.
+    const k = mapKey(key);
+    const record = encodeRecord(RecordType.Set, key, value);
+    await this.#submit("set", k, record, HEADER_SIZE + key.length, value.length);
+  }
+
+  async delete(key: Buffer): Promise<boolean> {
+    this.#ensureOpen();
+    validateKey(key);
+    const k = mapKey(key);
+    const tombstone = encodeRecord(RecordType.Delete, key, Buffer.alloc(0));
+    return this.#submit("delete", k, tombstone, 0, 0);
+  }
+
+  /** How much of each segment is live. Dead bytes are what `compact()` would reclaim. */
+  stats(): KVStats {
+    this.#ensureOpen();
+    const liveBySegment = new Map<number, number>();
+    for (const [k, entry] of this.#index) {
+      // k is latin1: one character per key byte, so k.length is the key's size in bytes.
+      const recordSize = HEADER_SIZE + k.length + entry.valueSize;
+      liveBySegment.set(entry.segment, (liveBySegment.get(entry.segment) ?? 0) + recordSize);
+    }
+
+    const segments = [...this.#segments.values()].map((segment) => ({
+      id: segment.id,
+      bytes: segment.size,
+      liveBytes: liveBySegment.get(segment.id) ?? 0,
+      active: segment === this.#active,
+    }));
+    return {
+      keys: this.#index.size,
+      totalBytes: segments.reduce((sum, s) => sum + s.bytes, 0),
+      liveBytes: segments.reduce((sum, s) => sum + s.liveBytes, 0),
+      segments,
+      commits: { ...this.#commits },
+    };
+  }
+
+  /**
+   * Merges every immutable segment into one file holding only live data (ADR-0007).
+   * Reads and writes keep working while it runs. Calls made during a compaction wait for it.
+   */
+  async compact(): Promise<CompactionResult> {
+    this.#ensureOpen();
+    const result = this.#compaction.then(() => this.#compactNow());
+    this.#compaction = result.catch(() => undefined);
+    return result;
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await this.#compaction; // let a running compaction finish
+    await this.#queue; // let writes that were already queued finish
+    await Promise.allSettled([...this.#segments.values()].map((segment) => segment.file.close()));
+  }
+
+  #ensureOpen(): void {
+    if (this.#closed) throw new DatabaseClosedError();
+  }
+
+  /** Runs `task` after every task queued before it has finished. */
+  #enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.#queue.then(task);
+    // The next task waits for this one whether it succeeds or fails.
+    this.#queue = result.catch(() => undefined);
+    return result;
+  }
+
+  /**
+   * Adds a write to the next group commit (ADR-0010). Writes that arrive while a commit is
+   * writing and fsyncing all wait together, and the next commit handles them with one write and
+   * one fsync. Each still resolves only once its record is durable.
+   */
+  #submit(
+    kind: PendingWrite["kind"],
+    k: string,
+    record: Buffer,
+    valueStart: number,
+    valueSize: number,
+  ): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      this.#pending.push({ kind, k, record, valueStart, valueSize, resolve, reject });
+      if (!this.#flushQueued) {
+        this.#flushQueued = true;
+        // #flush settles every write itself; it never rejects.
+        void this.#enqueue(() => this.#flush());
+      }
+    });
+  }
+
+  /** One group commit: takes the writes waiting now, writes them, fsyncs once, updates the index. */
+  async #flush(): Promise<void> {
+    // Take a batch of at most MAX_BATCH_BYTES (always at least one write).
+    let take = 0;
+    let bytes = 0;
+    while (take < this.#pending.length && (take === 0 || bytes < MAX_BATCH_BYTES)) {
+      bytes += this.#pending[take]!.record.length;
+      take++;
+    }
+    const batch = this.#pending.splice(0, take);
+    if (this.#pending.length > 0) {
+      void this.#enqueue(() => this.#flush()); // the rest goes in the next commit
+    } else {
+      this.#flushQueued = false; // the next write starts a new commit
+    }
+
+    // Decide what each write does, in call order, as if they ran one after another. A delete
+    // must see the sets and deletes before it in the same batch, which aren't in the index yet.
+    const existsAfter = new Map<string, boolean>();
+    const toWrite: PendingWrite[] = [];
+    const noops: PendingWrite[] = [];
+    for (const write of batch) {
+      if (write.kind === "delete" && !(existsAfter.get(write.k) ?? this.#index.has(write.k))) {
+        noops.push(write); // deleting a key that doesn't exist writes nothing
+        continue;
+      }
+      existsAfter.set(write.k, write.kind === "set");
+      toWrite.push(write);
+    }
+    for (const write of noops) write.resolve(false);
+
+    let locations: Array<{ segment: number; offset: number }>;
+    try {
+      locations = await this.#appendMany(toWrite.map((write) => write.record));
+    } catch (err) {
+      for (const write of toWrite) write.reject(err);
+      return;
+    }
+
+    if (toWrite.length > 0) {
+      this.#commits.batches++;
+      this.#commits.writes += toWrite.length;
+    }
+    // Durable now. Update the index in call order, so the last write of a key wins.
+    toWrite.forEach((write, i) => {
+      const { segment, offset } = locations[i]!;
+      if (write.kind === "set") {
+        this.#index.set(write.k, {
+          segment,
+          valueOffset: offset + write.valueStart,
+          valueSize: write.valueSize,
+        });
+      } else {
+        this.#index.delete(write.k);
+      }
+    });
+    for (const write of toWrite) write.resolve(true);
+  }
+
+  /**
+   * Appends records in order with as few writes as possible and one fsync (if configured).
+   * Returns where each was written.
+   */
+  async #appendMany(records: Buffer[]): Promise<Array<{ segment: number; offset: number }>> {
+    if (records.length === 0) return [];
+    if (this.#failure) throw this.#failure;
+    try {
+      const locations: Array<{ segment: number; offset: number }> = [];
+      let parts: Buffer[] = [];
+      let partsBytes = 0;
+      const writeParts = async (): Promise<void> => {
+        if (partsBytes === 0) return;
+        await writeAll(this.#active.file, parts.length === 1 ? parts[0]! : Buffer.concat(parts));
+        this.#active.size += partsBytes;
+        parts = [];
+        partsBytes = 0;
+      };
+
+      for (const record of records) {
+        const end = this.#active.size + partsBytes;
+        // Never split a record across files. An empty segment takes any record, even a huge one.
+        if (end > 0 && end + record.length > this.#maxSegmentBytes) {
+          await writeParts();
+          await this.#roll(); // fsyncs the full segment
+        }
+        locations.push({ segment: this.#active.id, offset: this.#active.size + partsBytes });
+        parts.push(record);
+        partsBytes += record.length;
+      }
+      await writeParts();
+      if (this.#sync === "always") await this.#active.file.sync();
+      return locations;
+    } catch (err) {
+      // The end of the file is now unknown, and a failed fsync can't safely be retried.
+      this.#failure = new StorageError("write failed; database is read-only until reopened", err);
+      throw this.#failure;
+    }
+  }
+
+  /** Starts a new active segment. The old one stays open for reads, and is never written again. */
+  async #roll(): Promise<void> {
+    // fsync the full segment first, even with sync: "none" (it's once per segment). Then only
+    // the newest segment can ever have a torn tail, which is what open() relies on.
+    await this.#active.file.sync();
+    const next = await createSegment(this.#dir, this.#active.id + 1);
+    this.#segments.set(next.id, next);
+    this.#active = next;
+  }
+
+  async #compactNow(): Promise<CompactionResult> {
+    if (this.#failure) throw this.#failure;
+    // The inputs are every segment except the active one, chosen now. Segments created by
+    // writes during the compaction are newer than all of them and are left alone.
+    const inputs = [...this.#segments.values()].filter((segment) => segment !== this.#active);
+    const newest = inputs[inputs.length - 1];
+    if (newest === undefined) return { segmentsCompacted: 0, bytesBefore: 0, bytesAfter: 0 };
+    const bytesBefore = inputs.reduce((sum, segment) => sum + segment.size, 0);
+    const tempPath = path.join(this.#dir, COMPACTION_TEMP_FILE);
+
+    // Step 1: copy. Runs alongside reads and writes.
+    const output = await writeCompacted(inputs, this.#index, newest.id, tempPath);
+
+    // Steps 2 and 3 run in the write queue, so no write happens in the middle of the swap.
+    await this.#enqueue(() => this.#swap(inputs, newest, output, tempPath));
+    return { segmentsCompacted: inputs.length, bytesBefore, bytesAfter: output.size };
+  }
+
+  async #swap(
+    inputs: Segment[],
+    newest: Segment,
+    output: CompactedFile,
+    tempPath: string,
+  ): Promise<void> {
+    const file = await openFile(tempPath, "r");
+    try {
+      // No await from here to the end of the loop: a get() sees either the old state or the
+      // new one, never a mix.
+      for (const segment of inputs) {
+        if (segment !== newest) this.#segments.delete(segment.id);
+      }
+      // Same id as the newest input: the file is about to be renamed to that name. Replacing an
+      // existing key keeps its place in the Map, so the Map stays in id order (oldest first).
+      this.#segments.set(newest.id, { id: newest.id, file, size: output.size });
+      for (const { key, from, to } of output.moves) {
+        // Compare-and-swap: only if the key was not overwritten or deleted while we copied.
+        if (this.#index.get(key) === from) this.#index.set(key, to);
+      }
+
+      // Reads that started before the swap may still be using the old files. Wait for them,
+      // then close the files: Windows may refuse to replace or delete a file that is open.
+      await Promise.allSettled([...this.#reads]);
+      await Promise.all(inputs.map((segment) => segment.file.close()));
+
+      // Step 2: atomically replace the newest input with the new file.
+      await rename(tempPath, path.join(this.#dir, segmentFileName(newest.id)));
+      await fsyncDirectory(this.#dir);
+      // Step 3: delete the other inputs. Thanks to the kept tombstones, a crash part-way through
+      // is safe whichever files survive (ADR-0007); oldest first is simply the natural order.
+      for (const segment of inputs) {
+        if (segment !== newest) await unlink(path.join(this.#dir, segmentFileName(segment.id)));
+      }
+      await fsyncDirectory(this.#dir);
+    } catch (err) {
+      // Memory and disk may now disagree. Reads still work; reopening repairs the rest.
+      this.#failure = new StorageError(
+        "compaction failed; database is read-only until reopened",
+        err,
+      );
+      throw this.#failure;
+    }
+  }
+}
+
+/** Reads a record and checks it is the one the index entry promises. Returns its value. */
+async function readValue(segment: Segment, entry: IndexEntry, k: string): Promise<Buffer> {
+  // k is latin1, so k.length is the key's size in bytes.
+  const recordOffset = entry.valueOffset - HEADER_SIZE - k.length;
+  const record = Buffer.alloc(HEADER_SIZE + k.length + entry.valueSize);
+  await readExactly(segment.file, record, recordOffset);
+
+  // Verify the WHOLE record (not just the value): its checksum and its key.
+  const decoded = decodeRecord(record, recordOffset);
+  if (decoded.type !== RecordType.Set || mapKey(decoded.key) !== k) {
+    throw new CorruptionError(
+      `index points at the wrong record in segment ${segment.id} at offset ${recordOffset}`,
+    );
+  }
+  // `value` is a view into `record`, a Buffer nobody else holds, so no copy is needed.
+  return decoded.value;
+}
+
+/**
+ * Cuts the file at `length` and fsyncs the cut.
+ * Uses its own read-write handle: on Windows, an append-mode handle may only add data at the end,
+ * and truncating through it fails with EPERM.
+ */
+async function truncateDurably(file: string, length: number): Promise<void> {
+  const handle = await openFile(file, "r+");
+  try {
+    await handle.truncate(length);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+```
+
+**How group commit works, step by step.**
+
+1. **`set` and `delete` no longer queue a task each.** They call `#submit`, which pushes a
+   `PendingWrite` onto `#pending` and returns a promise that the commit will settle.
+2. **The first write queues one commit** (`#flushQueued`). Later writes just join `#pending`.
+   That is the whole batching mechanism, and there are no timers. While a commit is busy with
+   its write and fsync (~0.5–1 ms), every new write piles up in `#pending`, and the **next**
+   commit takes them all.
+3. **`#flush` takes a batch** of up to 4 MiB, so a burst of large values can't build one giant
+   buffer. If more is pending, it queues the next commit straight away.
+4. **It decides every write's outcome before writing anything,** in call order. Only `delete`
+   can be a no-op, when its key doesn't exist. But "exists" must include the batch's own earlier
+   writes, which aren't in the index yet: `set a` then `delete a` in one batch must delete. The
+   `existsAfter` map holds each key's state as of the previous write in the batch. A test checks
+   exactly this, and a mutation that ignores it is caught.
+5. **`#appendMany` writes every record with one `write` and one `fsync`**:
+   - `parts` collects the records for the current segment.
+   - If a record would overflow the segment, the parts so far are written, the segment is rolled
+     (and fsynced, as since Stage 4), and the record starts the new one. A batch can span
+     segments, but a record never does.
+   - Each record's location is computed **before** writing: the segment's size plus the parts
+     ahead of it.
+6. **Only after the fsync** is the index updated, in call order so the last write of a key wins,
+   and is every caller's promise resolved. A test holds the fsync open and checks that nobody
+   has been told "done".
+7. **On failure**, every write in the batch is rejected, and `#failure` makes the database
+   read-only, as before.
+
+**Things that did not change.**
+
+- The `#queue` itself. Commits are tasks in it, and so is compaction's swap, so a swap never
+  happens in the middle of a commit.
+- `close()` still waits for `#queue`, so pending writes are committed before the files close.
+- Durability. `sync: "none"` batches too (fewer `write` calls), but has no fsync to share.
+
+**`stats().commits`.** `batches` and `writes`: `writes / batches` is the average batch size.
+That number explained the TCP result below, and the dashboard can show it.
+
+**The other changes:**
+
+- `index.ts` exports `crc32` (for the benchmark) and the `CommitStats` type.
+- `vitest.config.ts` raises the engine's test timeout (see "What building it taught us").
+
+### Part 3: the server
+
+### File 11: `server/src/histogram.ts`
+
+```ts
+/** Each bucket is this much wider than the one before: percentiles are within 10%. */
+const GROWTH = 1.1;
+const LOG_GROWTH = Math.log(GROWTH);
+/** Buckets 1..N-1 cover 1 µs up to about 66 seconds; bucket N takes anything bigger. */
+const BUCKETS = 190;
+
+export interface HistogramSnapshot {
+  count: number;
+  /** Microseconds. Exact: computed from the sum, not from the buckets. */
+  mean: number;
+  /** Percentiles, in microseconds: the upper edge of the bucket holding that rank. */
+  p50: number;
+  p90: number;
+  p99: number;
+  p999: number;
+  /** The largest value recorded, exact. */
+  max: number;
+  /**
+   * The non-empty buckets as [upper edge in µs, count]; the last bucket's edge is
+   * Number.MAX_VALUE, meaning "anything bigger". Counts only grow, so the difference
+   * between two snapshots is the histogram of what happened in between (Stage 8 uses this for
+   * "the last few seconds", the same way a rate is computed from two readings of a counter).
+   */
+  buckets: Array<[number, number]>;
+}
+
+/**
+ * A latency histogram with logarithmic buckets (concept 3). Memory is fixed, however many values
+ * are recorded: a server can keep one per command for months.
+ *
+ * Bucket 0 holds values below 1 µs. Bucket i (1 ≤ i ≤ BUCKETS) holds values from GROWTH^(i-1)
+ * up to GROWTH^i µs. The last bucket also takes anything bigger.
+ */
+export class Histogram {
+  // Float64, not Uint32: counts stay exact up to 2^53, far beyond 4 billion.
+  readonly #counts = new Float64Array(BUCKETS + 1);
+  #count = 0;
+  #sum = 0;
+  #max = 0;
+
+  record(micros: number): void {
+    if (!(micros >= 0)) return; // ignore NaN and negatives (a clock glitch)
+    this.#counts[bucketOf(micros)]!++;
+    this.#count++;
+    this.#sum += micros;
+    if (micros > this.#max) this.#max = micros;
+  }
+
+  get count(): number {
+    return this.#count;
+  }
+
+  /**
+   * The value at percentile `p` (0–100): the upper edge of the bucket that holds that rank, but
+   * never more than the true maximum. Erring upwards means it never makes latency look better
+   * than it was.
+   */
+  percentile(p: number): number {
+    if (this.#count === 0) return Number.NaN;
+    const rank = Math.max(1, Math.ceil((p / 100) * this.#count));
+    let seen = 0;
+    for (let i = 0; i < this.#counts.length; i++) {
+      seen += this.#counts[i]!;
+      if (seen >= rank) return Math.min(upperEdge(i), this.#max);
+    }
+    return this.#max;
+  }
+
+  snapshot(): HistogramSnapshot {
+    const buckets: Array<[number, number]> = [];
+    this.#counts.forEach((n, i) => {
+      if (n > 0) buckets.push([round(upperEdge(i)), n]);
+    });
+    return {
+      count: this.#count,
+      mean: this.#count === 0 ? Number.NaN : round(this.#sum / this.#count),
+      p50: round(this.percentile(50)),
+      p90: round(this.percentile(90)),
+      p99: round(this.percentile(99)),
+      p999: round(this.percentile(99.9)),
+      max: round(this.#max),
+      buckets,
+    };
+  }
+}
+
+function bucketOf(micros: number): number {
+  if (micros < 1) return 0;
+  // A value exactly on an edge (GROWTH^k) belongs to bucket k, whose upper edge it is.
+  return Math.min(BUCKETS, Math.max(1, Math.ceil(Math.log(micros) / LOG_GROWTH)));
+}
+
+/**
+ * The highest value a bucket can hold. The last bucket also takes everything bigger, so it has
+ * no real upper edge: Number.MAX_VALUE stands for "unbounded" (JSON can't hold Infinity), and
+ * percentile() then falls back to the true maximum instead of reporting about 66 s.
+ */
+function upperEdge(bucket: number): number {
+  if (bucket === 0) return 1;
+  if (bucket === BUCKETS) return Number.MAX_VALUE;
+  return GROWTH ** bucket;
+}
+
+/** Two decimals: enough for microseconds, and keeps the JSON short. */
+function round(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+```
+
+- **`bucketOf`:** `log(µs) / log(1.1)` is "how many times do I multiply 1 by 1.1 to reach this
+  value". Rounding up gives the bucket whose upper edge is at or above the value. Below 1 µs
+  goes to bucket 0; beyond the range goes to the last bucket. Each recording costs one
+  logarithm and an array increment, with no allocation.
+- **`percentile`** walks the counts until it has passed `rank` values, and returns that bucket's
+  **upper** edge, capped at the true maximum. Upper, not lower, so the answer is never better
+  than reality. A test generates 20,000 latency-like values and checks every percentile lies
+  between the exact value and 10% above it.
+- **The last bucket**, which takes everything bigger, has no real upper edge, so its edge is
+  `Number.MAX_VALUE`, and `percentile` falls back to the exact max. The first version used
+  1.1^190 ≈ 73 s, and a test recording 10¹² µs caught it reporting 73 s. The error direction
+  was "better than reality", exactly what this histogram promises never to do.
+- **`Float64Array` for counts:** exact integers up to 2^53. A `Uint32Array` would wrap around
+  after 4.3 billion: at 50,000 requests a second, after a day.
+- **`snapshot().buckets`** lists only the non-empty buckets. Counts only grow, so subtracting two
+  snapshots gives the histogram of the interval between them. That is how Stage 8 can show
+  "p99 over the last 10 seconds" from a server that only keeps totals; a test does the
+  subtraction.
+
+### File 12: `server/src/metrics.ts`
+
+```ts
+import { Histogram, type HistogramSnapshot } from "./histogram.js";
+
+export interface CommandMetrics {
+  /** How many times it ran. */
+  calls: number;
+  /** How many of those got an error reply. */
+  errors: number;
+  /** Time spent running it in the server, µs (not network or queueing time). */
+  latency: HistogramSnapshot;
+}
+
+/** Everything METRICS returns, apart from the engine's stats. */
+export interface ServerMetricsSnapshot {
+  uptimeSeconds: number;
+  connections: {
+    /** Open right now (a gauge). */
+    open: number;
+    /** Accepted since start (a counter). */
+    accepted: number;
+  };
+  /** Counters since start. */
+  bytes: { received: number; sent: number };
+  /** Connections closed for sending something that isn't valid RESP. */
+  protocolErrors: number;
+  /** Per command, for the commands that have run at least once. */
+  commands: Record<string, CommandMetrics>;
+}
+
+/**
+ * The server's live metrics (concept 7): counters, gauges and latency histograms. Everything is
+ * a total since start; whoever reads it computes rates from the difference between two reads.
+ */
+export class ServerMetrics {
+  readonly #startedAt = Date.now();
+  readonly #known: ReadonlySet<string>;
+  readonly #commands = new Map<string, { calls: number; errors: number; latency: Histogram }>();
+  #accepted = 0;
+  #received = 0;
+  #sent = 0;
+  #protocolErrors = 0;
+
+  /** `known`: the command names to track one by one. */
+  constructor(known: Iterable<string>) {
+    this.#known = new Set(known);
+  }
+
+  connectionAccepted(): void {
+    this.#accepted++;
+  }
+
+  bytesReceived(n: number): void {
+    this.#received += n;
+  }
+
+  bytesSent(n: number): void {
+    this.#sent += n;
+  }
+
+  protocolError(): void {
+    this.#protocolErrors++;
+  }
+
+  /**
+   * Records one command. Names the server doesn't know are all counted as "UNKNOWN": a client
+   * sending millions of made-up names must not make this map grow without limit.
+   */
+  commandRan(name: string, micros: number, failed: boolean): void {
+    const key = this.#known.has(name) ? name : "UNKNOWN";
+    let entry = this.#commands.get(key);
+    if (entry === undefined) {
+      entry = { calls: 0, errors: 0, latency: new Histogram() };
+      this.#commands.set(key, entry);
+    }
+    entry.calls++;
+    if (failed) entry.errors++;
+    entry.latency.record(micros);
+  }
+
+  snapshot(openConnections: number): ServerMetricsSnapshot {
+    const commands: Record<string, CommandMetrics> = {};
+    for (const [name, entry] of [...this.#commands].sort(([a], [b]) => a.localeCompare(b))) {
+      commands[name] = {
+        calls: entry.calls,
+        errors: entry.errors,
+        latency: entry.latency.snapshot(),
+      };
+    }
+    return {
+      uptimeSeconds: Math.round((Date.now() - this.#startedAt) / 1000),
+      connections: { open: openConnections, accepted: this.#accepted },
+      bytes: { received: this.#received, sent: this.#sent },
+      protocolErrors: this.#protocolErrors,
+      commands,
+    };
+  }
+}
+```
+
+- **Counters, a gauge and histograms** (concept 7). `connections.open` is a gauge, passed in
+  because the server owns the connection set. Everything else is a total since start.
+- **`UNKNOWN`.** Metrics keyed by user input are a classic memory leak and attack: a client
+  sending `AAAA`, `AAAB`, … would create one histogram per name, forever. Only the names in the
+  command table are tracked separately. Real monitoring systems call this keeping
+  **cardinality** bounded.
+- **Sorted output**, so two snapshots list commands in the same order.
+
+### File 13: `server/src/commands.ts`
+
+```ts
+import { type KV, KVError } from "@kvdb/engine";
+import type { RespValue } from "@kvdb/protocol";
+
+/** What a command may need besides the database. */
+export interface CommandContext {
+  /** The server's metrics, with the engine's stats (METRICS). */
+  metrics(): unknown;
+}
+
+export interface CommandResult {
+  reply: RespValue;
+  /** Close the connection once the reply is sent (QUIT). */
+  close?: boolean;
+}
+
+interface Command {
+  /** How many arguments it takes, not counting the command name. */
+  minArgs: number;
+  maxArgs: number;
+  run(db: KV, args: Buffer[], context: CommandContext): Promise<CommandResult>;
+}
+
+const OK: CommandResult = { reply: { kind: "simple", value: "OK" } };
+
+const integer = (value: number): CommandResult => ({ reply: { kind: "integer", value } });
+const bulk = (value: Buffer | null): CommandResult => ({ reply: { kind: "bulk", value } });
+const json = (value: unknown): CommandResult => bulk(Buffer.from(JSON.stringify(value)));
+const error = (message: string): CommandResult => ({ reply: { kind: "error", message } });
+
+/** Every command the server understands (ADR-0008). Names are matched in upper case. */
+const COMMANDS = new Map<string, Command>([
+  [
+    "PING",
+    {
+      minArgs: 0,
+      maxArgs: 1,
+      run: async (_db, args) =>
+        args[0] === undefined ? { reply: { kind: "simple", value: "PONG" } } : bulk(args[0]),
+    },
+  ],
+  [
+    "GET",
+    { minArgs: 1, maxArgs: 1, run: async (db, args) => bulk((await db.get(args[0]!)) ?? null) },
+  ],
+  [
+    "SET",
+    {
+      minArgs: 2,
+      maxArgs: 2,
+      run: async (db, args) => {
+        await db.set(args[0]!, args[1]!);
+        return OK;
+      },
+    },
+  ],
+  [
+    "DEL",
+    {
+      minArgs: 1,
+      maxArgs: Infinity,
+      run: async (db, keys) => {
+        let deleted = 0;
+        for (const key of keys) if (await db.delete(key)) deleted++;
+        return integer(deleted);
+      },
+    },
+  ],
+  [
+    "EXISTS",
+    {
+      minArgs: 1,
+      maxArgs: Infinity,
+      run: async (db, keys) => {
+        // The engine has no has(), so this reads each value: fine for now.
+        let found = 0;
+        for (const key of keys) if ((await db.get(key)) !== undefined) found++;
+        return integer(found);
+      },
+    },
+  ],
+  ["STATS", { minArgs: 0, maxArgs: 0, run: async (db) => json(db.stats()) }],
+  ["COMPACT", { minArgs: 0, maxArgs: 0, run: async (db) => json(await db.compact()) }],
+  [
+    "METRICS",
+    { minArgs: 0, maxArgs: 0, run: async (_db, _args, context) => json(context.metrics()) },
+  ],
+  ["QUIT", { minArgs: 0, maxArgs: 0, run: async () => ({ ...OK, close: true }) }],
+]);
+
+/** The names of every command, upper case: metrics track these one by one. */
+export const COMMAND_NAMES: readonly string[] = [...COMMANDS.keys()];
+
+/**
+ * Runs one request (the command name followed by its arguments) and returns the reply.
+ * Never throws: every failure becomes an error reply, and the connection stays usable.
+ */
+export async function execute(
+  db: KV,
+  request: Buffer[],
+  context: CommandContext,
+): Promise<CommandResult> {
+  const [nameBytes, ...args] = request;
+  if (nameBytes === undefined) return error("ERR empty command");
+  const name = nameBytes.toString("latin1").toUpperCase();
+  const command = COMMANDS.get(name);
+  if (command === undefined) return error(`ERR unknown command '${name.slice(0, 64)}'`);
+  if (args.length < command.minArgs || args.length > command.maxArgs) {
+    return error(`ERR wrong number of arguments for '${name}'`);
+  }
+
+  try {
+    return await command.run(db, args, context);
+  } catch (err) {
+    // Engine errors carry a stable code (INVALID_KEY, STORAGE_FAILED...): it becomes the first
+    // word of the error, as in Redis, so clients can tell them apart.
+    if (err instanceof KVError) return error(`${err.code} ${err.message}`);
+    // Anything else is a bug in the server. Log it, but don't kill every other client.
+    console.error("kvdb: command failed", err);
+    return error("ERR internal error");
+  }
+}
+```
+
+- **`CommandContext`.** `METRICS` needs more than the database: the server's counters and the
+  connection count. Rather than give every command the whole server, commands get a small
+  interface with exactly what they may use. Tests or other servers can provide their own.
+- **`COMMAND_NAMES`** comes from the same table the commands run from, so the metrics' "known"
+  list can't drift from the real commands.
+
+### File 14: `server/src/connection.ts`
+
+```ts
+import type { Socket } from "node:net";
+import { performance } from "node:perf_hooks";
+import type { KV } from "@kvdb/engine";
+import { ProtocolError, RespDecoder, type RespValue, encode } from "@kvdb/protocol";
+import { type CommandContext, type CommandResult, execute } from "./commands.js";
+import type { ServerMetrics } from "./metrics.js";
+
+export interface ConnectionLimits {
+  maxBulkLength: number;
+  maxArrayLength: number;
+  /** Stop reading a client's commands while this many of them are waiting or running. */
+  maxPending: number;
+}
+
+/** A snapshot of one connection, for tests and (later) the dashboard. */
+export interface ConnectionInfo {
+  id: number;
+  remoteAddress: string;
+  /** Commands finished so far. */
+  commands: number;
+  /** Commands received and not finished yet. */
+  pending: number;
+  /** True while the server has stopped reading from this client (backpressure). */
+  paused: boolean;
+  /** Reply bytes written but not yet handed to the OS: what a slow reader costs us. */
+  bufferedBytes: number;
+}
+
+/** How long a closing connection may take before it's cut off. */
+const SHUTDOWN_TIMEOUT_MS = 5000;
+
+/**
+ * One client. Commands run one at a time in the order they arrived, so replies go out in
+ * that order too, and a command always sees the effects of the ones before it.
+ */
+export class Connection {
+  readonly id: number;
+  readonly #socket: Socket;
+  readonly #db: KV;
+  readonly #decoder: RespDecoder;
+  readonly #maxPending: number;
+  readonly #metrics: ServerMetrics;
+  readonly #context: CommandContext;
+  /** Resolves when the socket is fully closed. */
+  readonly closed: Promise<void>;
+  /** Each command waits for this promise: the previous command. */
+  #queue: Promise<void> = Promise.resolve();
+  #pending = 0;
+  #commands = 0;
+  /** No new commands are taken (protocol error, QUIT, or the server is shutting down). */
+  #stopped = false;
+  /** A reply asked to close the connection: commands still queued are skipped. */
+  #closing = false;
+  /** The client has finished sending (half-close). Its commands still get their replies. */
+  #inputEnded = false;
+
+  constructor(
+    id: number,
+    socket: Socket,
+    db: KV,
+    limits: ConnectionLimits,
+    metrics: ServerMetrics,
+    context: CommandContext,
+  ) {
+    this.id = id;
+    this.#socket = socket;
+    this.#db = db;
+    this.#metrics = metrics;
+    this.#context = context;
+    this.#decoder = new RespDecoder(limits);
+    this.#maxPending = limits.maxPending;
+    this.closed = new Promise((resolve) => socket.once("close", () => resolve()));
+
+    socket.on("data", (chunk: Buffer) => {
+      this.#metrics.bytesReceived(chunk.length);
+      if (this.#stopped) return; // ignore anything sent after QUIT or a protocol error
+      this.#decoder.push(chunk);
+      this.#readCommands();
+    });
+    socket.on("end", () => {
+      this.#inputEnded = true;
+      this.#readCommands();
+      this.#maybeEnd();
+    });
+    socket.on("drain", () => this.#updateFlow());
+    // Without an "error" listener, one client's ECONNRESET would crash the whole server.
+    // Node destroys the socket after the error; "close" follows.
+    socket.on("error", () => undefined);
+  }
+
+  info(): ConnectionInfo {
+    return {
+      id: this.id,
+      remoteAddress: `${this.#socket.remoteAddress}:${this.#socket.remotePort}`,
+      commands: this.#commands,
+      pending: this.#pending,
+      paused: this.#socket.isPaused(),
+      bufferedBytes: this.#socket.writableLength,
+    };
+  }
+
+  /** Graceful close: finish the commands already received, send their replies, then close. */
+  async shutdown(): Promise<void> {
+    this.#stopped = true;
+    this.#maybeEnd();
+    const timer = setTimeout(() => this.#socket.destroy(), SHUTDOWN_TIMEOUT_MS);
+    await this.closed;
+    clearTimeout(timer);
+  }
+
+  /** Takes complete commands from the decoder, as long as there is room in the queue. */
+  #readCommands(): void {
+    while (!this.#stopped && this.#pending < this.#maxPending) {
+      let request: Buffer[];
+      try {
+        const value = this.#decoder.next();
+        if (value === undefined) break; // need more bytes
+        request = toRequest(value);
+      } catch (err) {
+        if (!(err instanceof ProtocolError)) throw err;
+        this.#metrics.protocolError();
+        // We no longer know where the next command starts: reply (after the replies already
+        // owed), then close.
+        this.#stopped = true;
+        const reply: RespValue = { kind: "error", message: `ERR protocol error: ${err.message}` };
+        this.#enqueue(async () => ({ reply, close: true }));
+        break;
+      }
+      this.#enqueue(() => this.#run(request));
+    }
+    this.#updateFlow();
+  }
+
+  /** Runs one command and records it in the metrics: its time in the server, and the outcome. */
+  async #run(request: Buffer[]): Promise<CommandResult> {
+    const start = performance.now();
+    const result = await execute(this.#db, request, this.#context);
+    const name = request[0]?.toString("latin1").toUpperCase() ?? "";
+    this.#metrics.commandRan(
+      name,
+      (performance.now() - start) * 1000,
+      result.reply.kind === "error",
+    );
+    return result;
+  }
+
+  #enqueue(run: () => Promise<CommandResult>): void {
+    this.#pending++;
+    this.#queue = this.#queue
+      .then(async () => {
+        // Commands already received would keep producing replies even while the socket is
+        // paused. So don't start the next one while the client is behind on reading.
+        await this.#repliesFlushed();
+        if (this.#closing) return;
+        const { reply, close } = await run();
+        this.#commands++;
+        if (this.#socket.writable) {
+          const bytes = encode(reply);
+          this.#metrics.bytesSent(bytes.length);
+          this.#socket.write(bytes);
+        }
+        if (close) {
+          this.#closing = true;
+          this.#stopped = true;
+        }
+      })
+      .catch((err: unknown) => {
+        // execute() never throws, so this is a bug: drop the client rather than the server.
+        console.error("kvdb: connection failed", err);
+        this.#socket.destroy();
+      })
+      .finally(() => {
+        this.#pending--;
+        this.#readCommands(); // there is room in the queue again
+        this.#maybeEnd();
+      });
+  }
+
+  /** Resolves when the replies sent so far are flushed to the OS (or the socket is closed). */
+  #repliesFlushed(): Promise<void> {
+    const socket = this.#socket;
+    if (!socket.writableNeedDrain || socket.destroyed) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = (): void => {
+        socket.off("drain", done);
+        socket.off("close", done);
+        resolve();
+      };
+      socket.on("drain", done);
+      socket.on("close", done);
+    });
+  }
+
+  /** Pauses reading while the client is ahead of us; resumes when it isn't any more. */
+  #updateFlow(): void {
+    if (this.#socket.destroyed) return;
+    // writableNeedDrain: write() returned false and "drain" hasn't fired yet, so the client is
+    // not reading its replies fast enough.
+    const busy = this.#pending >= this.#maxPending || this.#socket.writableNeedDrain;
+    if (busy) this.#socket.pause();
+    else if (this.#socket.isPaused()) this.#socket.resume();
+  }
+
+  /** Ends our side of the connection once nothing is left to do. */
+  #maybeEnd(): void {
+    if (this.#pending > 0 || this.#socket.writableEnded) return;
+    if (this.#stopped || this.#inputEnded) this.#socket.end();
+  }
+}
+
+/** A request must be an array of bulk strings: the command name, then its arguments. */
+function toRequest(value: RespValue): Buffer[] {
+  if (value.kind !== "array" || value.items === null) {
+    throw new ProtocolError("a request must be an array of bulk strings");
+  }
+  return value.items.map((item) => {
+    if (item.kind !== "bulk" || item.value === null) {
+      throw new ProtocolError("a request must be an array of bulk strings");
+    }
+    return item.value;
+  });
+}
+```
+
+- **`#run`** times `execute` with `performance.now()`. What it measures is the time **in the
+  server**: the engine, plus argument checks. It doesn't include the time a command waited
+  behind earlier ones on its connection, or the network. A client sees more; the dashboard can
+  show both (Stage 8).
+- **The name** is taken from the request itself (upper-cased); `ServerMetrics` maps unknown
+  ones to `UNKNOWN`.
+- **Bytes** are counted where they pass: every received chunk, and every encoded reply before it
+  is written.
+- **Protocol errors** are counted where the decoder throws.
+- A `METRICS` command doesn't see itself: it is recorded **after** it runs, so its own call
+  appears in the next snapshot.
+
+### File 15: `server/src/server.ts`
+
+```ts
+import { type AddressInfo, type Server, type Socket, createServer } from "node:net";
+import { type KV, type KVStats, MAX_VALUE_SIZE } from "@kvdb/engine";
+import { COMMAND_NAMES, type CommandContext } from "./commands.js";
+import { Connection, type ConnectionInfo, type ConnectionLimits } from "./connection.js";
+import { ServerMetrics, type ServerMetricsSnapshot } from "./metrics.js";
+
+export const DEFAULT_HOST = "127.0.0.1";
+export const DEFAULT_PORT = 7379;
+
+export interface ServerOptions {
+  /** Default 127.0.0.1: only programs on this machine can connect. */
+  host?: string;
+  /** Default 7379. 0 picks a free port (tests). */
+  port?: number;
+  /** Default 1,000. */
+  maxPendingPerConnection?: number;
+}
+
+/** What METRICS returns: the server's metrics and the engine's stats, in one JSON object. */
+export interface MetricsReport extends ServerMetricsSnapshot {
+  engine: KVStats;
+}
+
+/** A TCP server that gives clients access to one open database (ADR-0008). */
+export class KVServer {
+  readonly #db: KV;
+  readonly #limits: ConnectionLimits;
+  readonly #server: Server;
+  readonly #connections = new Set<Connection>();
+  readonly #metrics = new ServerMetrics(COMMAND_NAMES);
+  readonly #context: CommandContext = { metrics: () => this.metrics() };
+  #nextId = 1;
+
+  private constructor(db: KV, limits: ConnectionLimits) {
+    this.#db = db;
+    this.#limits = limits;
+    // allowHalfOpen: when a client finishes sending, keep our side open until its replies are
+    // sent. Otherwise `printf "..." | nc` style clients would lose their last replies.
+    this.#server = createServer({ allowHalfOpen: true }, (socket) => this.#accept(socket));
+  }
+
+  /** Starts listening. The database stays owned by the caller: close it after `close()`. */
+  static async start(db: KV, options: ServerOptions = {}): Promise<KVServer> {
+    const server = new KVServer(db, {
+      maxBulkLength: MAX_VALUE_SIZE,
+      maxArrayLength: 1024,
+      maxPending: options.maxPendingPerConnection ?? 1000,
+    });
+    await server.#listen(options.port ?? DEFAULT_PORT, options.host ?? DEFAULT_HOST);
+    return server;
+  }
+
+  /** The port it listens on (useful with port 0). */
+  get port(): number {
+    return (this.#server.address() as AddressInfo).port;
+  }
+
+  connections(): ConnectionInfo[] {
+    return [...this.#connections].map((connection) => connection.info());
+  }
+
+  /** The live metrics (ADR-0010), also available to clients as the METRICS command. */
+  metrics(): MetricsReport {
+    return { ...this.#metrics.snapshot(this.#connections.size), engine: this.#db.stats() };
+  }
+
+  /**
+   * Graceful shutdown: stop accepting connections, let every client's received commands
+   * finish and get their replies, then close the connections.
+   */
+  async close(): Promise<void> {
+    const stopped = new Promise<void>((resolve) => this.#server.close(() => resolve()));
+    await Promise.all([...this.#connections].map((connection) => connection.shutdown()));
+    await stopped;
+  }
+
+  #listen(port: number, host: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.#server.once("error", reject); // e.g. EADDRINUSE: the port is taken
+      this.#server.listen(port, host, () => {
+        this.#server.off("error", reject);
+        resolve();
+      });
+    });
+  }
+
+  #accept(socket: Socket): void {
+    // Send small replies at once instead of waiting to batch them (Nagle's algorithm).
+    socket.setNoDelay(true);
+    this.#metrics.connectionAccepted();
+    const connection = new Connection(
+      this.#nextId++,
+      socket,
+      this.#db,
+      this.#limits,
+      this.#metrics,
+      this.#context,
+    );
+    this.#connections.add(connection);
+    void connection.closed.then(() => this.#connections.delete(connection));
+  }
+}
+```
+
+- The server owns one `ServerMetrics` and hands it to every connection.
+- `#context.metrics` is an arrow function, so it runs `this.metrics()` at the moment `METRICS`
+  executes, with fresh numbers.
+- `metrics()` adds `db.stats()` under `engine`. One request gives the dashboard everything.
+- `MetricsReport` is the shape, exported for TypeScript users (Stage 8).
+
+### File 16: `server/src/index.ts`
+
+```ts
+export {
+  KVServer,
+  DEFAULT_HOST,
+  DEFAULT_PORT,
+  type MetricsReport,
+  type ServerOptions,
+} from "./server.js";
+export { Histogram, type HistogramSnapshot } from "./histogram.js";
+export type { CommandMetrics, ServerMetricsSnapshot } from "./metrics.js";
+export type { ConnectionInfo } from "./connection.js";
+```
+
+### Part 4: client and CLI
+
+`client/src/client.ts` gains one method, beside `stats()`:
+
+```ts
+  /** The server's live metrics and engine stats (Stage 7). Untrusted JSON, like stats(). */
+  async metrics(): Promise<unknown> {
+    return jsonReply(await this.command("METRICS"));
+  }
+```
+
+In the CLI:
+
+- `format.ts`: `METRICS` joins `STATS` and `COMPACT` in `JSON_COMMANDS`, so it is pretty-printed.
+- `help.ts`: one line, `{ name: "METRICS", args: "", summary: "Show live metrics: commands,
+latency, connections." }`.
+
+That `help` and tab completion pick it up from one table entry is the payoff of Stage 6's "one
+table, two uses".
+
+### The tests
+
+The whole project now has **226 tests**, all passing, four full runs in a row.
+
+**`engine/test/group-commit.test.ts`**: group commit's promises, one test each.
+
+```ts
+import { open, readdir, stat } from "node:fs/promises";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { KV, StorageError } from "../src/index.js";
+import { b, makeTempDir, removeDir } from "./helpers.js";
+
+/** The prototype every FileHandle shares, so a spy sees the database's own file calls. */
+async function fileHandlePrototype(
+  dir: string,
+): Promise<{ sync(): Promise<void>; write(...args: unknown[]): Promise<unknown> }> {
+  const handle = await open(path.join(dir, "probe"), "w");
+  await handle.close();
+  return Object.getPrototypeOf(handle) as never;
+}
+
+describe("group commit", () => {
+  let dir: string;
+  let db: KV | undefined;
+
+  beforeEach(async () => {
+    dir = await makeTempDir();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await db?.close();
+    db = undefined;
+    await removeDir(dir);
+  });
+
+  it("covers many concurrent writes with one write and one fsync", async () => {
+    db = await KV.open(dir, { sync: "always" });
+    const proto = await fileHandlePrototype(dir);
+    const syncs = vi.spyOn(proto, "sync");
+    const writes = vi.spyOn(proto, "write");
+
+    await Promise.all(Array.from({ length: 50 }, (_, i) => db!.set(b(`k${i}`), b(`v${i}`))));
+
+    expect(syncs).toHaveBeenCalledTimes(1);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(db.stats().commits).toEqual({ batches: 1, writes: 50 });
+    for (let i = 0; i < 50; i++) expect((await db.get(b(`k${i}`)))?.toString()).toBe(`v${i}`);
+  });
+
+  it("batches the writes that arrive while an fsync is running", async () => {
+    db = await KV.open(dir, { sync: "always" });
+    const proto = await fileHandlePrototype(dir);
+    const realSync = proto.sync;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let calls = 0;
+    vi.spyOn(proto, "sync").mockImplementation(async function (this: unknown) {
+      calls++;
+      if (calls === 1) await gate; // the first commit's fsync is slow
+      return realSync.call(this);
+    });
+
+    const first = db.set(b("first"), b("1"));
+    await vi.waitUntil(() => calls === 1); // the first commit is in its fsync
+    const later = Array.from({ length: 20 }, (_, i) => db!.set(b(`k${i}`), b("x")));
+    let laterDone = false;
+    void Promise.all(later).then(() => (laterDone = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(laterDone).toBe(false); // nobody hears "done" before their fsync
+
+    release();
+    await Promise.all([first, ...later]);
+    expect(calls).toBe(2); // the 20 later writes shared the second fsync
+  });
+
+  it("applies a batch in call order: deletes see the sets before them", async () => {
+    db = await KV.open(dir, { sync: "none" });
+    const results = await Promise.all([
+      db.set(b("a"), b("1")),
+      db.delete(b("a")), // a exists: set just before it in the same batch
+      db.delete(b("a")), // already deleted by the previous one
+      db.set(b("k"), b("first")),
+      db.set(b("k"), b("second")),
+      db.delete(b("never")),
+    ]);
+    expect(results).toEqual([undefined, true, false, undefined, undefined, false]);
+    expect(await db.get(b("a"))).toBeUndefined();
+    expect((await db.get(b("k")))?.toString()).toBe("second");
+
+    await db.close();
+    db = await KV.open(dir); // and the log on disk says the same
+    expect(await db.get(b("a"))).toBeUndefined();
+    expect((await db.get(b("k")))?.toString()).toBe("second");
+  });
+
+  it("splits a batch across segments without splitting a record", async () => {
+    db = await KV.open(dir, { sync: "always", maxSegmentBytes: 100 });
+    const value = Buffer.alloc(30, 7); // records of 11 + 3 + 30 = 44 bytes: two per segment
+    await Promise.all(Array.from({ length: 9 }, (_, i) => db!.set(b(`k${i}`), value)));
+    const logs = (await readdir(dir)).filter((name) => name.endsWith(".log"));
+    expect(logs.length).toBe(5);
+    for (const name of logs)
+      expect((await stat(path.join(dir, name))).size).toBeLessThanOrEqual(100);
+
+    await db.close();
+    db = await KV.open(dir, { maxSegmentBytes: 100 });
+    for (let i = 0; i < 9; i++) expect(await db.get(b(`k${i}`))).toEqual(value);
+  });
+
+  it("fails every write of a batch when the write fails, and stays read-only", async () => {
+    db = await KV.open(dir, { sync: "always" });
+    await db.set(b("before"), b("ok"));
+    const proto = await fileHandlePrototype(dir);
+    vi.spyOn(proto, "write").mockRejectedValueOnce(new Error("disk full"));
+
+    const results = await Promise.allSettled([db.set(b("x"), b("1")), db.set(b("y"), b("2"))]);
+    for (const result of results) {
+      expect(result.status).toBe("rejected");
+      expect((result as PromiseRejectedResult).reason).toBeInstanceOf(StorageError);
+    }
+    expect(await db.get(b("x"))).toBeUndefined(); // never acknowledged, never visible
+    await expect(db.set(b("z"), b("3"))).rejects.toThrow(/read-only/);
+    expect((await db.get(b("before")))?.toString()).toBe("ok");
+  });
+});
+```
+
+How it counts system calls: every `FileHandle` shares one prototype. `fileHandlePrototype`
+opens a throwaway file to get it, and `vi.spyOn(proto, "sync")` then sees the database's own
+fsyncs. The "batches the writes that arrive while an fsync is running" test replaces `sync`
+with a version that waits on a gate for its first call. That holds the first commit open
+while 20 more writes arrive, and lets the test check that none of them is acknowledged early.
+
+**`engine/test/io.test.ts`**: the chunked reader and writer, and recovery of logs bigger than one
+chunk.
+
+```ts
+import { randomBytes } from "node:crypto";
+import { appendFile, open, readFile, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CorruptionError, KV, MAX_VALUE_SIZE } from "../src/index.js";
+import { BufferedWriter, CHUNK_SIZE, SequentialReader } from "../src/io.js";
+import { b, makeTempDir, removeDir } from "./helpers.js";
+
+describe("SequentialReader and BufferedWriter", () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await makeTempDir();
+  });
+
+  afterEach(async () => {
+    await removeDir(dir);
+  });
+
+  it("hands out any range, including ones that cross chunk boundaries", async () => {
+    const data = randomBytes(CHUNK_SIZE * 2 + 1234);
+    const file = path.join(dir, "data");
+    await writeFile(file, data);
+    const handle = await open(file, "r");
+    try {
+      const reader = new SequentialReader(handle, data.length);
+      // Pieces of awkward sizes, front to back, some straddling a chunk edge, one skip forward.
+      const pieces: Array<[number, number]> = [
+        [0, 11],
+        [11, 100],
+        [CHUNK_SIZE - 5, 10],
+        [CHUNK_SIZE + 5, CHUNK_SIZE + 100], // bigger than a chunk
+        [data.length - 7, 7],
+      ];
+      for (const [offset, length] of pieces) {
+        expect(await reader.read(offset, length)).toEqual(data.subarray(offset, offset + length));
+      }
+      await expect(reader.read(data.length - 1, 2)).rejects.toThrow(RangeError);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("reads each chunk once when going front to back", async () => {
+    const data = randomBytes(CHUNK_SIZE * 3);
+    const file = path.join(dir, "data");
+    await writeFile(file, data);
+    const handle = await open(file, "r");
+    const spy = vi.spyOn(handle, "read");
+    try {
+      const reader = new SequentialReader(handle, data.length);
+      for (let offset = 0; offset + 120 <= data.length; offset += 120)
+        await reader.read(offset, 120);
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(4); // 3 chunks (+1 for a straddle)
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("writes small pieces in large chunks, and everything after flush", async () => {
+    const file = path.join(dir, "out");
+    const handle = await open(file, "w");
+    const spy = vi.spyOn(handle, "write");
+    const pieces = Array.from({ length: 30_000 }, (_, i) => Buffer.from(`piece ${i};`));
+    try {
+      const writer = new BufferedWriter(handle);
+      for (const piece of pieces) await writer.write(piece);
+      await writer.flush();
+      expect(spy.mock.calls.length).toBeLessThan(5);
+    } finally {
+      await handle.close();
+    }
+    expect(await readFile(file)).toEqual(Buffer.concat(pieces));
+  });
+});
+
+// Several MiB of data per test: slow when every package's tests run at once, or on CI.
+describe("recovery of a log bigger than one chunk", { timeout: 30_000 }, () => {
+  let dir: string;
+  let db: KV | undefined;
+  const logPath = (): string => path.join(dir, "000001.log");
+
+  beforeEach(async () => {
+    dir = await makeTempDir();
+  });
+
+  afterEach(async () => {
+    await db?.close();
+    db = undefined;
+    await removeDir(dir);
+  });
+
+  /** About 3 MiB of records of many sizes (some bigger than a chunk), so they cross chunk edges. */
+  async function writeMany(): Promise<Map<string, Buffer>> {
+    const expected = new Map<string, Buffer>();
+    const writer = await KV.open(dir, { sync: "none" });
+    // Not awaited one by one: group commit writes them in a few large batches, in this order.
+    const writes: Promise<void>[] = [];
+    for (let i = 0; i < 400; i++) {
+      const value = randomBytes((i * 7919) % 20_000);
+      expected.set(`k${i}`, value);
+      writes.push(writer.set(b(`k${i}`), value));
+    }
+    const huge = randomBytes(MAX_VALUE_SIZE); // its record is bigger than one chunk
+    expected.set("huge", huge);
+    writes.push(writer.set(b("huge"), huge));
+    for (let i = 400; i < 500; i++) {
+      expected.set(`k${i}`, randomBytes(i));
+      writes.push(writer.set(b(`k${i}`), expected.get(`k${i}`)!));
+    }
+    await Promise.all(writes);
+    await writer.close();
+    expect((await stat(logPath())).size).toBeGreaterThan(3 * CHUNK_SIZE);
+    return expected;
+  }
+
+  it("finds every record", async () => {
+    const expected = await writeMany();
+    db = await KV.open(dir);
+    expect(db.recovery.truncatedBytes).toBe(0);
+    for (const [key, value] of expected) expect(await db.get(b(key))).toEqual(value);
+  });
+
+  it("still cuts a torn tail", async () => {
+    const expected = await writeMany();
+    const sizeBefore = (await stat(logPath())).size;
+    await appendFile(logPath(), Buffer.from([1, 2, 3, 4, 5, 6, 7])); // half a header
+    db = await KV.open(dir);
+    expect(db.recovery.truncatedBytes).toBe(7);
+    expect((await stat(logPath())).size).toBe(sizeBefore);
+    expect(await db.get(b("k499"))).toEqual(expected.get("k499"));
+  });
+
+  it("still refuses damage in the middle, in a later chunk", async () => {
+    await writeMany();
+    const handle = await open(logPath(), "r+");
+    await handle.write(Buffer.from([0xff]), 0, 1, CHUNK_SIZE + 12_345);
+    await handle.close();
+    await expect(KV.open(dir)).rejects.toThrow(CorruptionError);
+  });
+});
+```
+
+The existing recovery tests use logs of a few hundred bytes, which fit in a single chunk. So they
+can't catch a chunk-boundary bug. These tests write ~3 MiB, including a 1 MiB value whose record
+is bigger than a chunk, and check:
+
+- every record is found;
+- a torn tail is still cut;
+- damage in the **second** chunk is still refused.
+
+**`engine/test/segments.test.ts`** gained one line in its `stats()` test:
+`commits: { batches: 3, writes: 3 }`. Each `set` there is awaited before the next, so each is
+its own commit.
+
+**`server/test/histogram.test.ts`**:
+
+```ts
+import { describe, expect, it } from "vitest";
+import { Histogram } from "../src/histogram.js";
+
+/** The exact nearest-rank percentile, to compare against. */
+function exact(values: number[], p: number): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.max(1, Math.ceil((p / 100) * sorted.length)) - 1]!;
+}
+
+describe("Histogram", () => {
+  it("is empty at first", () => {
+    const h = new Histogram();
+    expect(h.count).toBe(0);
+    expect(h.percentile(50)).toBeNaN();
+    expect(h.snapshot()).toMatchObject({ count: 0, buckets: [] });
+  });
+
+  it("keeps the count, mean and max exact", () => {
+    const h = new Histogram();
+    for (const v of [10, 20, 30, 1000]) h.record(v);
+    expect(h.snapshot()).toMatchObject({ count: 4, mean: 265, max: 1000 });
+  });
+
+  it("gives percentiles within 10% above the exact value, never below", () => {
+    const h = new Histogram();
+    const values: number[] = [];
+    // Latency-like data: mostly around 100 µs, with a long tail up to seconds.
+    for (let i = 0; i < 20_000; i++) {
+      const v = Math.exp(4.6 + Math.random() * 2 + (Math.random() < 0.01 ? 6 : 0));
+      values.push(v);
+      h.record(v);
+    }
+    for (const p of [50, 90, 99, 99.9]) {
+      const truth = exact(values, p);
+      const estimate = h.percentile(p);
+      expect(estimate).toBeGreaterThanOrEqual(truth);
+      expect(estimate).toBeLessThanOrEqual(truth * 1.1 + 1e-9);
+    }
+    expect(h.percentile(100)).toBe(Math.max(...values));
+  });
+
+  it("puts values on a bucket edge into the bucket that edge closes", () => {
+    const h = new Histogram();
+    h.record(1.1 ** 10);
+    expect(h.percentile(50)).toBeCloseTo(1.1 ** 10, 9);
+  });
+
+  it("handles tiny, huge and invalid values", () => {
+    const h = new Histogram();
+    h.record(0.2); // below 1 µs: bucket 0
+    h.record(1e12); // far beyond the last edge: the last bucket
+    h.record(Number.NaN);
+    h.record(-5);
+    expect(h.count).toBe(2);
+    expect(h.percentile(50)).toBeLessThanOrEqual(1);
+    expect(h.percentile(100)).toBe(1e12); // capped at the true max
+  });
+
+  it("uses fixed memory: the number of buckets doesn't grow with the values", () => {
+    const h = new Histogram();
+    for (let i = 0; i < 100_000; i++) h.record(Math.random() * 1e8);
+    expect(h.snapshot().buckets.length).toBeLessThanOrEqual(191);
+  });
+
+  it("lets two snapshots be subtracted, bucket by bucket", () => {
+    const h = new Histogram();
+    for (let i = 0; i < 100; i++) h.record(50);
+    const before = new Map(h.snapshot().buckets);
+    for (let i = 0; i < 10; i++) h.record(5000);
+    const after = h.snapshot().buckets;
+    const between = after
+      .map(([edge, n]) => [edge, n - (before.get(edge) ?? 0)] as const)
+      .filter(([, n]) => n > 0);
+    expect(between).toHaveLength(1);
+    expect(between[0]![1]).toBe(10);
+    expect(between[0]![0]).toBeGreaterThanOrEqual(5000);
+  });
+});
+```
+
+**`server/test/metrics.test.ts`**: `METRICS` over a real connection.
+
+```ts
+import { KVClient, ServerError } from "@kvdb/client";
+import { KV } from "@kvdb/engine";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { KVServer, type MetricsReport } from "../src/index.js";
+import { connectRaw, makeTempDir, removeDir, waitUntil } from "./helpers.js";
+
+describe("METRICS", () => {
+  let dir: string;
+  let db: KV;
+  let server: KVServer;
+  let client: KVClient;
+
+  beforeEach(async () => {
+    dir = await makeTempDir();
+    db = await KV.open(dir, { sync: "none" });
+    server = await KVServer.start(db, { port: 0 });
+    client = await KVClient.connect({ port: server.port });
+  });
+
+  afterEach(async () => {
+    await client.close();
+    await server.close();
+    await db.close();
+    await removeDir(dir);
+  });
+
+  const metrics = async (): Promise<MetricsReport> => (await client.metrics()) as MetricsReport;
+
+  it("counts each command, its errors and its latency", async () => {
+    await client.set("a", "1");
+    await client.set("b", "2");
+    await client.get("a");
+    await client.get("").catch(() => undefined); // INVALID_KEY: an error reply
+
+    const m = await metrics();
+    expect(m.commands.SET).toMatchObject({ calls: 2, errors: 0 });
+    expect(m.commands.GET).toMatchObject({ calls: 2, errors: 1 });
+    expect(m.commands.GET!.latency.count).toBe(2);
+    expect(m.commands.GET!.latency.p50).toBeGreaterThan(0);
+    expect(m.commands.DEL).toBeUndefined(); // only commands that have run
+  });
+
+  it("counts every made-up command name as UNKNOWN", async () => {
+    for (const name of ["FOO", "BAR", "BAZ"]) {
+      await expect(client.command(name)).rejects.toThrow(ServerError);
+    }
+    const m = await metrics();
+    expect(m.commands.UNKNOWN).toMatchObject({ calls: 3, errors: 3 });
+    expect(Object.keys(m.commands)).not.toContain("FOO");
+  });
+
+  it("reports connections, bytes and protocol errors", async () => {
+    const raw = await connectRaw(server.port);
+    raw.socket.write("garbage\r\n"); // not RESP: the server replies with an error and closes
+    await raw.closed;
+    await waitUntil(() => server.metrics().connections.open === 1);
+
+    const m = await metrics();
+    expect(m.connections).toEqual({ open: 1, accepted: 2 });
+    expect(m.protocolErrors).toBe(1);
+    expect(m.bytes.received).toBeGreaterThan(0);
+    expect(m.bytes.sent).toBeGreaterThan(0);
+  });
+
+  it("includes the engine's stats, with the group commit counters", async () => {
+    await Promise.all([client.set("x", "1"), client.set("y", "2")]);
+    const m = await metrics();
+    expect(m.engine.keys).toBe(2);
+    expect(m.engine.commits.writes).toBe(2);
+    expect(m.uptimeSeconds).toBeGreaterThanOrEqual(0);
+  });
+
+  it("is the same data the server object reports in-process", async () => {
+    await client.ping();
+    const viaServer = server.metrics();
+    expect(viaServer.commands.PING?.calls).toBe(1);
+  });
+});
+```
+
+**`bench/test/bench.test.ts`**: the statistics, the load generator, and a tiny real run of two
+scenarios.
+
+```ts
+import { describe, expect, it } from "vitest";
+import { runLoad } from "../src/harness.js";
+import { describeMachine } from "../src/machine.js";
+import { formatNumber, renderReport } from "../src/report.js";
+import { SCENARIOS } from "../src/scenarios.js";
+import { median, percentile, summarize } from "../src/stats.js";
+
+describe("percentile (nearest rank)", () => {
+  const hundred = Float64Array.from({ length: 100 }, (_, i) => i + 1); // 1..100
+
+  it("returns real samples at the expected ranks", () => {
+    expect(percentile(hundred, 50)).toBe(50);
+    expect(percentile(hundred, 99)).toBe(99);
+    expect(percentile(hundred, 99.9)).toBe(100);
+    expect(percentile(hundred, 100)).toBe(100);
+    expect(percentile(hundred, 0)).toBe(1);
+  });
+
+  it("works for tiny inputs", () => {
+    expect(percentile([7], 50)).toBe(7);
+    expect(percentile([1, 2], 50)).toBe(1);
+    expect(percentile([], 50)).toBeNaN();
+  });
+});
+
+describe("summarize", () => {
+  it("shows what an average hides", () => {
+    // 99 fast requests and one very slow one.
+    const samples = [...Array.from({ length: 99 }, () => 1000), 1_000_000];
+    const s = summarize(samples);
+    expect(s.mean).toBeCloseTo(10_990, 5); // describes no request at all
+    expect(s.p50).toBe(1000);
+    expect(s.p99).toBe(1000);
+    expect(s.max).toBe(1_000_000);
+  });
+
+  it("sorts numerically, not as text", () => {
+    expect(summarize([9, 10, 100]).p50).toBe(10);
+  });
+});
+
+describe("median", () => {
+  it("handles odd and even counts", () => {
+    expect(median([3, 1, 2])).toBe(2);
+    expect(median([4, 1, 3, 2])).toBe(2.5);
+  });
+});
+
+describe("runLoad", () => {
+  it("runs callers concurrently and records every measured operation", async () => {
+    let running = 0;
+    let maxRunning = 0;
+    const result = await runLoad(
+      async () => {
+        running++;
+        maxRunning = Math.max(maxRunning, running);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        running--;
+      },
+      { concurrency: 4, durationMs: 100, warmupMs: 20 },
+    );
+    expect(maxRunning).toBe(4);
+    expect(result.latency.count).toBe(result.operations);
+    expect(result.operations).toBeGreaterThan(0); // how many depends on how busy the machine is
+    expect(result.latency.p50).toBeGreaterThanOrEqual(1500); // ≥ ~2 ms, in µs
+  });
+});
+
+describe("report", () => {
+  it("formats numbers for reading", () => {
+    expect(formatNumber(12345.6)).toBe("12,346");
+    expect(formatNumber(3.21)).toBe("3.2");
+    expect(formatNumber(Number.NaN)).toBe("–");
+  });
+
+  it("renders every scenario of a quick run", async () => {
+    const settings = { runs: 1, durationMs: 50, warmupMs: 10 };
+    const quick = SCENARIOS.filter(
+      (s) => s.name.startsWith("engine set, sync none") || s.name === "tcp PING, 1 client",
+    );
+    const results = [];
+    for (const s of quick) results.push(await s.run(settings));
+    const report = renderReport(describeMachine(), settings, results);
+    expect(report).toMatch(/\| engine set, sync none, 1 caller \| [\d,.]+ \|/);
+    expect(report).toMatch(/\| tcp PING, 1 client \|/);
+  });
+});
+```
+
+The client and CLI got one test each: `metrics()` parses the JSON reply (fake server), and
+`formatHuman` pretty-prints a `METRICS` reply.
+
+**Mutation checks.** Each was applied alone, then the package's tests were run:
+
+| Mutation                                          | Caught by                                                    |
+| ------------------------------------------------- | ------------------------------------------------------------ |
+| Callers resolved before the fsync finishes        | "batches the writes that arrive while an fsync is running"   |
+| No batching: one write per commit                 | "covers many concurrent writes with one write and one fsync" |
+| A delete ignores the earlier writes in its batch  | "applies a batch in call order"                              |
+| Index updated in reverse order                    | "applies a batch in call order" (`k` = "first")              |
+| Records before a segment roll not written first   | "splits a batch across segments…"                            |
+| Only the first write of a failed batch rejected   | "fails every write of a batch…"                              |
+| Commit counter not kept                           | `stats()` and group-commit tests                             |
+| `SequentialReader` forgets where its chunk starts | io tests and every recovery test                             |
+| Compaction output never flushed                   | compaction tests                                             |
+| Histogram reports the lower bucket edge           | "within 10% above the exact value, never below"              |
+| Last bucket edge bounded again                    | "handles tiny, huge and invalid values"                      |
+| Unknown command names tracked one by one          | "counts every made-up command name as UNKNOWN"               |
+| Bytes sent not counted                            | "reports connections, bytes and protocol errors"             |
+| Benchmark percentile rank rounded down            | "returns real samples at the expected ranks"                 |
+
+All 14 caught.
+
+## Results
+
+Old and new code, built side by side and run alternately under the same conditions (full
+tables in `docs/benchmarks/RESULTS.md`). The unchanged CRC32 is the control.
+
+| Scenario                              | Old            | New              | Old p50    | New p50 |
+| ------------------------------------- | -------------- | ---------------- | ---------- | ------- |
+| Engine `set`, sync always, 1 caller   | ~1,150–1,370/s | ~1,130–1,160/s   | 0.6–0.8 ms | 0.8 ms  |
+| Engine `set`, sync always, 16 callers | ~1,170–1,270/s | ~18,300–18,550/s | 13 ms      | 0.8 ms  |
+| Engine `set`, sync always, 64 callers | ~1,190–1,450/s | ~67,900–69,150/s | 41–54 ms   | 0.9 ms  |
+| TCP `SET`, sync always, 16 clients    | ~1,110–1,150/s | ~10,850–10,890/s | 13.7 ms    | 1.3 ms  |
+| `open()`, 200,000 × 100 B             | 11.7–17.3 s    | 0.42–0.43 s      |            |         |
+| `compact()`, 44 MiB                   | 33.9–34.2 s    | 1.22–1.27 s      |            |         |
+| Control: CRC32, 128 B                 | 144 MiB/s      | 145 MiB/s        |            |         |
+
+Group commit doesn't just raise throughput: it **cuts latency** under load, from 13 ms to under
+1 ms with 16 callers. Without it, each caller waited for every other caller's fsync in turn.
+
+## What building it taught us
+
+**1. The predicted bottleneck was the wrong one.** Covered above: start-up was slow per system
+call, not per byte. The fix was 40 lines of chunked I/O, not a new file format. Hint files stay
+unbuilt, with the numbers that justify that recorded in ADR-0010.
+
+**2. Over TCP, group commit batches half as much.** With 16 TCP clients, durable throughput rose
+≈10×, not ≈15× as in-process. The commit counters gave the reason: an average of **7.9** writes
+per commit, not 16.
+
+- In-process, all 16 callers resubmit in the same instant the previous commit resolves them.
+- Over TCP, each reply travels to its client and the next command travels back, so commands
+  trickle in. The first to arrive starts a commit before the others are there.
+- And this benchmark's clients run in the server's process, so they share its one thread.
+
+The textbook remedy is to wait a few hundred microseconds before committing, to gather more
+(PostgreSQL's `commit_delay`). It trades a little latency for throughput, and it's not done.
+
+**3. The machine changes under you.** The first full "after" run showed `PING`, untouched code,
+at a third of its earlier speed: other programs were busy. Later, on a quiet machine, everything
+was ~35% slower than in the morning, **including our CRC32**. That is pure CPU code that hadn't
+changed, so the CPU itself had slowed (heat or power plan). A morning "before" against an
+afternoon "after" would have credited or blamed the code for the machine.
+
+The fix is the **A/B with a control**:
+
+- build the old code from `main` in a `git worktree`;
+- run old, new, old, new;
+- include something that didn't change.
+
+The control stayed flat (144–145 MiB/s), so the differences are real.
+
+**4. A histogram bug in the one direction that matters.** The last bucket reported ~73 s for any
+larger value: a percentile **better** than reality, which the design forbids. A test with an
+absurd value (10¹² µs) caught it. Tests at the extremes of a range find what tests in the middle
+don't.
+
+**5. Parallel tests share one disk.** After this stage, `pnpm test` runs ~226 tests across six
+packages at once, many doing real `fsync`s, on a laptop also running a browser. Tests that take
+0.2 s alone sometimes took over 5 s, the default limit. The engine's limit is now 20 s, with a
+comment saying why. The bench test no longer asserts a minimum throughput, which depends on the
+machine, only that the load generator behaves correctly.
+
+## Questions and answers
+
+**Q7.1** _"Your benchmark shows an average latency of 0.2 ms. Why isn't that enough to say the
+database is fast?"_
+
+_Answer:_ Because an average describes no actual request, and it hides exactly the requests
+that hurt.
+
+- **The tail hides in the mean.** 99 requests at 1 ms and one at 1 s average 11 ms, a number
+  nobody experienced. Our bench test pins this example. What users feel is the distribution: p50
+  for the typical request, p99 and p99.9 for the unlucky ones, and max.
+- **The tail gets amplified.** A page that makes 100 database calls waits for the slowest. With a
+  1% chance each of hitting the p99, about 63% of page loads hit it. So I report p50, p90, p99,
+  p99.9 and max, from exact samples, for every scenario.
+- **"Fast" needs a condition.** At what load, with how many concurrent callers, on what machine,
+  and with what durability? Our durable writes take 0.8 ms at p50 whether 1 or 64 callers are
+  writing, but throughput differs 60×. `sync: "none"` is 40× faster than `"always"`, and
+  meaningless without saying so. Each result needs its scenario, its machine, and its method
+  (closed-loop, warm-up, runs and spread) next to it.
+- **The method can flatter the tail.** A closed-loop benchmark under-reports stalls (coordinated
+  omission, Q7.3).
+
+**Q7.2** _"What is group commit? What does it trade, and why doesn't it weaken durability?"_
+
+_Answer:_ Group commit lets many writes share one `fsync`.
+
+**What it is.** An `fsync` costs about a millisecond here, far more than the write itself.
+Before Stage 7, each durable `set` did its own write and its own fsync, one after another, so
+the engine managed ~1,200 durable writes a second **however many clients were waiting**. With 64
+callers, each waited for 63 other fsyncs: p50 around 50 ms.
+
+**How ours works.** Writes go into a pending list. The first one queues a commit. While that
+commit is writing and fsyncing, new writes pile up. The next commit takes all of them, writes
+them with **one** `write` call and covers them with **one** `fsync`. There are no timers: the
+batch is "whatever arrived during the previous fsync", so it grows with the load by itself.
+Measured on the same machine: 16 callers went from ~1,200 to ~18,400 writes/s, and 64 callers
+from ~1,300 to ~68,500/s. p50 fell from 13–54 ms to under 1 ms.
+
+**Why durability is unchanged.** The promise to the caller is the same: `set` resolves only after
+**its** record is on disk. A write may now be acknowledged by an fsync that covers others too,
+but it is never acknowledged **before** an fsync that covers it. A test holds the fsync open and
+checks that no caller has been told "done". If the write or fsync fails, every write in the
+batch is rejected, and none of them was acknowledged.
+
+**What it trades.**
+
+- **Latency for a lone write:** nothing. With one caller there's nothing to batch, and our
+  numbers didn't change.
+- **Under load, a little minimum latency for a lot of throughput.** A write that arrives just
+  after a commit started waits for that commit, then its own. In practice this **lowered**
+  latency here, because the queue stopped growing.
+- **Code complexity.** Within a batch, a `delete` must see the `set` before it, which isn't in
+  the index yet. Records must be assigned locations, and possibly segments, before the write.
+  Each of these has a test and a mutation that the test catches.
+- **Batching less over the network.** Over TCP our commits average ~8 writes, not 16, because
+  commands trickle in. Waiting a few hundred microseconds to gather more (PostgreSQL's
+  `commit_delay`) would trade latency for throughput; we didn't.
+
+**Q7.3** _"What is coordinated omission, and does your benchmark suffer from it?"_
+
+_Answer:_ It's a way for a load generator to accidentally hide a system's worst moments. **Yes,
+ours does,** and it says so.
+
+**How it happens.** A **closed-loop** generator sends a request, waits for the reply, then sends
+the next. Suppose the server stalls for 1 second while the generator normally sends every 1 ms.
+Real users, who arrive whenever they like, would send ~1,000 requests during that second, all
+waiting, with latencies from 1 s down to 1 ms. The closed-loop generator sends **one**, waits the
+whole second, and records **one** slow sample. The tool has "coordinated" with the stalled
+system and omitted the 999 bad samples real users would have had. So p99 looks far better than
+users would see.
+
+**Ours.** `runLoad` is closed-loop: each of N callers waits for its reply before sending again.
+That fits the question "what latency do N busy callers see?", the right model for, say, 16
+application servers each with one connection. It understates "what happens at 20,000 requests
+a second when something stalls?". The harness's comment and every report's header say
+"closed-loop". The max column still shows the stalls that were sampled.
+
+**The honest alternative** is an **open-loop** generator. It schedules requests at a fixed rate
+regardless of replies, and measures each from when it **should** have been sent, not when it
+actually was. Tools like wrk2 and HdrHistogram's correction do this. It needs as many requests
+in flight as the stall produces. It would be the next step if this benchmark had to support a
+latency promise ("p99 under 2 ms at 10,000 requests/s").

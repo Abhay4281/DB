@@ -117,6 +117,11 @@ export class KVClient {
     return jsonReply(await this.command("STATS"));
   }
 
+  /** The server's live metrics and engine stats (Stage 7). Untrusted JSON, like stats(). */
+  async metrics(): Promise<unknown> {
+    return jsonReply(await this.command("METRICS"));
+  }
+
   /** Runs `db.compact()` on the server and returns its result. */
   async compact(): Promise<unknown> {
     return jsonReply(await this.command("COMPACT"));

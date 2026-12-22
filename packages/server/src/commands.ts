@@ -1,6 +1,12 @@
 import { type KV, KVError } from "@kvdb/engine";
 import type { RespValue } from "@kvdb/protocol";
 
+/** What a command may need besides the database. */
+export interface CommandContext {
+  /** The server's metrics, with the engine's stats (METRICS). */
+  metrics(): unknown;
+}
+
 export interface CommandResult {
   reply: RespValue;
   /** Close the connection once the reply is sent (QUIT). */
@@ -11,7 +17,7 @@ interface Command {
   /** How many arguments it takes, not counting the command name. */
   minArgs: number;
   maxArgs: number;
-  run(db: KV, args: Buffer[]): Promise<CommandResult>;
+  run(db: KV, args: Buffer[], context: CommandContext): Promise<CommandResult>;
 }
 
 const OK: CommandResult = { reply: { kind: "simple", value: "OK" } };
@@ -74,14 +80,25 @@ const COMMANDS = new Map<string, Command>([
   ],
   ["STATS", { minArgs: 0, maxArgs: 0, run: async (db) => json(db.stats()) }],
   ["COMPACT", { minArgs: 0, maxArgs: 0, run: async (db) => json(await db.compact()) }],
+  [
+    "METRICS",
+    { minArgs: 0, maxArgs: 0, run: async (_db, _args, context) => json(context.metrics()) },
+  ],
   ["QUIT", { minArgs: 0, maxArgs: 0, run: async () => ({ ...OK, close: true }) }],
 ]);
+
+/** The names of every command, upper case: metrics track these one by one. */
+export const COMMAND_NAMES: readonly string[] = [...COMMANDS.keys()];
 
 /**
  * Runs one request (the command name followed by its arguments) and returns the reply.
  * Never throws: every failure becomes an error reply, and the connection stays usable.
  */
-export async function execute(db: KV, request: Buffer[]): Promise<CommandResult> {
+export async function execute(
+  db: KV,
+  request: Buffer[],
+  context: CommandContext,
+): Promise<CommandResult> {
   const [nameBytes, ...args] = request;
   if (nameBytes === undefined) return error("ERR empty command");
   const name = nameBytes.toString("latin1").toUpperCase();
@@ -92,7 +109,7 @@ export async function execute(db: KV, request: Buffer[]): Promise<CommandResult>
   }
 
   try {
-    return await command.run(db, args);
+    return await command.run(db, args, context);
   } catch (err) {
     // Engine errors carry a stable code (INVALID_KEY, STORAGE_FAILED...): it becomes the first
     // word of the error, as in Redis, so clients can tell them apart.

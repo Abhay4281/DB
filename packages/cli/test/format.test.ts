@@ -46,8 +46,9 @@ describe("formatHuman", () => {
     expect(formatHuman(bulk(null))).toBe("(nil)");
   });
 
-  it("pretty-prints the JSON of STATS and COMPACT", () => {
+  it("pretty-prints the JSON of STATS, COMPACT and METRICS", () => {
     expect(formatHuman(bulk('{"keys":2}'), "STATS")).toBe('{\n  "keys": 2\n}');
+    expect(formatHuman(bulk('{"open":1}'), "METRICS")).toBe('{\n  "open": 1\n}');
     expect(formatHuman(bulk('{"keys":2}'), "GET")).toBe('"{\\"keys\\":2}"'); // a value: quoted
     expect(formatHuman(bulk("not json"), "STATS")).toBe('"not json"');
   });

@@ -17,6 +17,23 @@ import {
 } from "./segments.js";
 
 const DEFAULT_MAX_SEGMENT_BYTES = 64 * 1024 * 1024;
+/** Group commit writes at most about this much per batch; the rest waits for the next one. */
+const MAX_BATCH_BYTES = 4 * 1024 * 1024;
+
+/** A set or delete waiting for the next group commit. */
+interface PendingWrite {
+  kind: "set" | "delete";
+  /** The key, as an index key. */
+  k: string;
+  /** The encoded record: the value for a set, a tombstone for a delete. */
+  record: Buffer;
+  /** For a set: where the value starts inside `record`, and its size. */
+  valueStart: number;
+  valueSize: number;
+  /** A set resolves with true; a delete with whether the key existed. */
+  resolve(result: boolean): void;
+  reject(error: unknown): void;
+}
 
 export type SyncMode = "always" | "none";
 
@@ -43,12 +60,20 @@ export interface SegmentStats {
   active: boolean;
 }
 
+export interface CommitStats {
+  /** Group commits that wrote something, since open (each one write call and at most one fsync). */
+  batches: number;
+  /** Sets and deletes they wrote. writes / batches is the average batch size. */
+  writes: number;
+}
+
 export interface KVStats {
   keys: number;
   totalBytes: number;
   liveBytes: number;
   /** Oldest first. */
   segments: SegmentStats[];
+  commits: CommitStats;
 }
 
 export interface CompactionResult {
@@ -68,8 +93,13 @@ export class KV {
   readonly #segments: Map<number, Segment>;
   /** The newest segment: the only one written to. */
   #active: Segment;
-  /** Writes run one at a time: each one waits for this promise. */
+  /** Tasks that change the files (group commits, compaction swaps) run one at a time. */
   #queue: Promise<unknown> = Promise.resolve();
+  /** Writes waiting for the next group commit, in call order. */
+  #pending: PendingWrite[] = [];
+  /** True while a group commit is queued but hasn't taken its batch yet. */
+  #flushQueued = false;
+  readonly #commits: CommitStats = { batches: 0, writes: 0 };
   /** Compactions run one at a time too. */
   #compaction: Promise<unknown> = Promise.resolve();
   /** Reads in progress. Compaction waits for them before it closes the files they read. */
@@ -196,13 +226,7 @@ export class KV {
     // Take everything we need from the caller's Buffers NOW, before any await.
     const k = mapKey(key);
     const record = encodeRecord(RecordType.Set, key, value);
-    const valueStart = HEADER_SIZE + key.length;
-    const valueSize = value.length;
-
-    await this.#enqueue(async () => {
-      const { segment, offset } = await this.#append(record);
-      this.#index.set(k, { segment, valueOffset: offset + valueStart, valueSize });
-    });
+    await this.#submit("set", k, record, HEADER_SIZE + key.length, value.length);
   }
 
   async delete(key: Buffer): Promise<boolean> {
@@ -210,14 +234,7 @@ export class KV {
     validateKey(key);
     const k = mapKey(key);
     const tombstone = encodeRecord(RecordType.Delete, key, Buffer.alloc(0));
-
-    return this.#enqueue(async () => {
-      // Checked inside the queue, so any set() queued before us has already happened.
-      if (!this.#index.has(k)) return false;
-      await this.#append(tombstone);
-      this.#index.delete(k);
-      return true;
-    });
+    return this.#submit("delete", k, tombstone, 0, 0);
   }
 
   /** How much of each segment is live. Dead bytes are what `compact()` would reclaim. */
@@ -241,6 +258,7 @@ export class KV {
       totalBytes: segments.reduce((sum, s) => sum + s.bytes, 0),
       liveBytes: segments.reduce((sum, s) => sum + s.liveBytes, 0),
       segments,
+      commits: { ...this.#commits },
     };
   }
 
@@ -275,20 +293,120 @@ export class KV {
     return result;
   }
 
-  /** Appends one record (and fsyncs, if configured). Returns where it was written. */
-  async #append(record: Buffer): Promise<{ segment: number; offset: number }> {
+  /**
+   * Adds a write to the next group commit (ADR-0010). Writes that arrive while a commit is
+   * writing and fsyncing all wait together, and the next commit handles them with one write and
+   * one fsync. Each still resolves only once its record is durable.
+   */
+  #submit(
+    kind: PendingWrite["kind"],
+    k: string,
+    record: Buffer,
+    valueStart: number,
+    valueSize: number,
+  ): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      this.#pending.push({ kind, k, record, valueStart, valueSize, resolve, reject });
+      if (!this.#flushQueued) {
+        this.#flushQueued = true;
+        // #flush settles every write itself; it never rejects.
+        void this.#enqueue(() => this.#flush());
+      }
+    });
+  }
+
+  /** One group commit: takes the writes waiting now, writes them, fsyncs once, updates the index. */
+  async #flush(): Promise<void> {
+    // Take a batch of at most MAX_BATCH_BYTES (always at least one write).
+    let take = 0;
+    let bytes = 0;
+    while (take < this.#pending.length && (take === 0 || bytes < MAX_BATCH_BYTES)) {
+      bytes += this.#pending[take]!.record.length;
+      take++;
+    }
+    const batch = this.#pending.splice(0, take);
+    if (this.#pending.length > 0) {
+      void this.#enqueue(() => this.#flush()); // the rest goes in the next commit
+    } else {
+      this.#flushQueued = false; // the next write starts a new commit
+    }
+
+    // Decide what each write does, in call order, as if they ran one after another. A delete
+    // must see the sets and deletes before it in the same batch, which aren't in the index yet.
+    const existsAfter = new Map<string, boolean>();
+    const toWrite: PendingWrite[] = [];
+    const noops: PendingWrite[] = [];
+    for (const write of batch) {
+      if (write.kind === "delete" && !(existsAfter.get(write.k) ?? this.#index.has(write.k))) {
+        noops.push(write); // deleting a key that doesn't exist writes nothing
+        continue;
+      }
+      existsAfter.set(write.k, write.kind === "set");
+      toWrite.push(write);
+    }
+    for (const write of noops) write.resolve(false);
+
+    let locations: Array<{ segment: number; offset: number }>;
+    try {
+      locations = await this.#appendMany(toWrite.map((write) => write.record));
+    } catch (err) {
+      for (const write of toWrite) write.reject(err);
+      return;
+    }
+
+    if (toWrite.length > 0) {
+      this.#commits.batches++;
+      this.#commits.writes += toWrite.length;
+    }
+    // Durable now. Update the index in call order, so the last write of a key wins.
+    toWrite.forEach((write, i) => {
+      const { segment, offset } = locations[i]!;
+      if (write.kind === "set") {
+        this.#index.set(write.k, {
+          segment,
+          valueOffset: offset + write.valueStart,
+          valueSize: write.valueSize,
+        });
+      } else {
+        this.#index.delete(write.k);
+      }
+    });
+    for (const write of toWrite) write.resolve(true);
+  }
+
+  /**
+   * Appends records in order with as few writes as possible and one fsync (if configured).
+   * Returns where each was written.
+   */
+  async #appendMany(records: Buffer[]): Promise<Array<{ segment: number; offset: number }>> {
+    if (records.length === 0) return [];
     if (this.#failure) throw this.#failure;
     try {
-      // Never split a record across files. An empty segment takes any record, even a huge one.
-      if (this.#active.size > 0 && this.#active.size + record.length > this.#maxSegmentBytes) {
-        await this.#roll();
+      const locations: Array<{ segment: number; offset: number }> = [];
+      let parts: Buffer[] = [];
+      let partsBytes = 0;
+      const writeParts = async (): Promise<void> => {
+        if (partsBytes === 0) return;
+        await writeAll(this.#active.file, parts.length === 1 ? parts[0]! : Buffer.concat(parts));
+        this.#active.size += partsBytes;
+        parts = [];
+        partsBytes = 0;
+      };
+
+      for (const record of records) {
+        const end = this.#active.size + partsBytes;
+        // Never split a record across files. An empty segment takes any record, even a huge one.
+        if (end > 0 && end + record.length > this.#maxSegmentBytes) {
+          await writeParts();
+          await this.#roll(); // fsyncs the full segment
+        }
+        locations.push({ segment: this.#active.id, offset: this.#active.size + partsBytes });
+        parts.push(record);
+        partsBytes += record.length;
       }
-      const active = this.#active;
-      const offset = active.size;
-      await writeAll(active.file, record);
-      if (this.#sync === "always") await active.file.sync();
-      active.size += record.length;
-      return { segment: active.id, offset };
+      await writeParts();
+      if (this.#sync === "always") await this.#active.file.sync();
+      return locations;
     } catch (err) {
       // The end of the file is now unknown, and a failed fsync can't safely be retried.
       this.#failure = new StorageError("write failed; database is read-only until reopened", err);

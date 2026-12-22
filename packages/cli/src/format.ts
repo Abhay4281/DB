@@ -1,7 +1,7 @@
 import type { RespValue } from "@kvdb/protocol";
 
 /** Commands whose bulk reply is JSON: shown pretty-printed instead of as one quoted line. */
-const JSON_COMMANDS = new Set(["STATS", "COMPACT"]);
+const JSON_COMMANDS = new Set(["STATS", "COMPACT", "METRICS"]);
 
 /**
  * Shows bytes as a double-quoted string that `tokenize` reads back as the same bytes.

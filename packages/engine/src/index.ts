@@ -1,5 +1,6 @@
 export {
   KV,
+  type CommitStats,
   type CompactionResult,
   type KVOptions,
   type KVStats,
@@ -17,3 +18,6 @@ export {
   StorageError,
   type KVErrorCode,
 } from "./errors.js";
+
+/** Our CRC32, exported for the benchmarks (Stage 7) to compare against zlib.crc32. */
+export { crc32 } from "./crc32.js";

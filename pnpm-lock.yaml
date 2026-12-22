@@ -42,6 +42,18 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12))
 
+  packages/bench:
+    dependencies:
+      '@kvdb/client':
+        specifier: workspace:*
+        version: link:../client
+      '@kvdb/engine':
+        specifier: workspace:*
+        version: link:../engine
+      '@kvdb/server':
+        specifier: workspace:*
+        version: link:../server
+
   packages/cli:
     dependencies:
       '@kvdb/client':
