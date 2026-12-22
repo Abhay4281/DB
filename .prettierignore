@@ -2,3 +2,6 @@ dist
 coverage
 pnpm-lock.yaml
 .next
+out
+**/public/monaco
+next-env.d.ts

@@ -25,7 +25,7 @@ each stage together with their answers.
 | 5     | TCP server and protocol    | **Done**    |
 | 6     | CLI                        | **Done**    |
 | 7     | Metrics and benchmarks     | **Done**    |
-| 8     | Dashboard                  | Not started |
+| 8     | Dashboard                  | **Done**    |
 | 9     | Docker and CI hardening    | Not started |
 | E1–E6 | Extras (TTL → replication) | Not started |
 
@@ -11865,3 +11865,3445 @@ regardless of replies, and measures each from when it **should** have been sent,
 actually was. Tools like wrk2 and HdrHistogram's correction do this. It needs as many requests
 in flight as the stall produces. It would be the next step if this benchmark had to support a
 latency promise ("p99 under 2 ms at 10,000 requests/s").
+
+# 11. Stage 8 — Dashboard
+
+**Status:** Done (22 Dec 2026). 265 / 265 tests, `pnpm check` and `pnpm build` green. Questions
+answered with model answers.
+
+## Goal
+
+A web page to watch the database live and talk to it:
+
+- **Live view:** operations per second, latency percentiles, connections, keys, disk usage,
+  group commit batch sizes, and segments with their live and dead bytes.
+- **Console:** type commands, see replies.
+- **Actions:** compaction at the click of a button.
+
+It comes in two parts. `apps/dashboard-api` is a small web server that is a **client** of the
+database server. `apps/dashboard-web` is the page itself.
+
+## Concepts
+
+### 1. Why the browser can't talk to the database directly
+
+A browser can only speak HTTP and WebSocket. It cannot open a plain TCP connection to port 7379
+and speak RESP. So something must translate. That is the **dashboard API**, a pattern called
+**backend for frontend** (BFF): a server made for one front end.
+
+It earns its place in four ways:
+
+- **Translation:** RESP replies, including binary values, become JSON the page can use.
+- **Fan-out:** ten open browser tabs don't mean ten connections polling the database. The API
+  asks once per second and sends the answer to everyone.
+- **Computation:** rates and recent percentiles are computed once, in one place (concept 3).
+- **A boundary:** the database's address stays on the server. Later, this is where
+  authentication would go.
+
+### 2. Pull or push: polling and WebSockets
+
+- **Polling (pull):** the page asks "anything new?" every second over HTTP. It's simple, but
+  every request carries full HTTP headers, and the page only learns news at its next poll.
+- **WebSocket (push):** one long-lived connection, started as HTTP and then **upgraded**. Either
+  side can send messages at any time. The API pushes a snapshot each second to every connected
+  page.
+
+Dashboards, chats and live feeds use WebSockets, or a simpler one-way cousin, Server-Sent Events.
+
+### 3. From totals to rates and windows
+
+The server keeps only **totals since start** (Stage 7). The API turns two readings into "now":
+
+- **Rate:** `(calls now − calls 1 s ago) / elapsed seconds` is the operations per second.
+- **Recent latency:** each histogram snapshot lists its buckets' counts. Subtracting the counts
+  of 10 seconds ago from today's gives a histogram of **only the last 10 seconds**, and its p99
+  is the recent p99. A p99 "since start" would barely move after an hour of traffic, so it would
+  hide a problem that started a minute ago.
+- **Restarts:** if the server restarts, its totals start again from zero, and a difference would
+  come out negative. The API notices, because uptime or the accepted-connections total went
+  **down**, and starts over instead of drawing nonsense.
+
+Monitoring systems such as Prometheus work the same way: store counters, compute rates when
+reading.
+
+### 4. The same-origin policy, CORS, and why "only on localhost" isn't safe enough
+
+The dashboard API will listen on `127.0.0.1`, so other machines can't reach it. But **your
+browser** can, and your browser also runs pages from any website you visit. Could
+`evil.example` make your browser send `POST http://127.0.0.1:7380/api/command` with
+`{"line":"DEL important"}`?
+
+- **The same-origin policy** stops a page from **reading** responses from another origin. An
+  origin is scheme + host + port. **CORS** is how a server opts in to sharing responses with
+  other origins.
+- But some requests are **sent** anyway, before the browser decides whether the page may read
+  the answer. These are "simple" requests, such as a form `POST` with `text/plain`. The command
+  would **run**. That is **CSRF** (cross-site request forgery).
+- **WebSockets aren't covered by the same-origin policy at all.** Any page can open
+  `ws://127.0.0.1:7380` unless the server checks the `Origin` header. This is
+  **cross-site WebSocket hijacking**.
+
+Two defences, used together (the code adds two more: a `Host` check against DNS rebinding, and
+no type coercion of bodies; see File 4):
+
+1. **Accept only JSON bodies** (`Content-Type: application/json`). A cross-site page can't send
+   that without the browser first asking the server's permission (a **preflight**), which ours
+   refuses.
+2. **Check the `Origin` header** on every request that changes something, and on every
+   WebSocket upgrade. The browser sets it and pages can't forge it. Only the dashboard's own
+   origin passes.
+
+The same applies to many local developer tools, which is why several have had exactly this
+security bug.
+
+### 5. Next.js: what runs where
+
+Next.js builds React applications. In its App Router:
+
+- **Server components** render on the server (or at build time).
+- **Client components** (marked `"use client"`) run in the browser and can hold state, react to
+  clicks and keep a WebSocket open.
+
+Charts and the console are interactive, so they are client components.
+
+Next can also **export** a site as plain static files: HTML, JavaScript and CSS, with no Next
+server needed to serve them. The dashboard API can then serve those files itself, so one
+process and one port serve both the page and its data.
+
+### 6. The browser's own limits
+
+- **Charts:** keep a fixed window of points, such as the last 5 minutes at 1 per second. Memory
+  stays bounded however long the page is open. This is the same idea as the server's
+  fixed-memory histogram.
+- **Binary values:** a value may not be text. The console shows it the way the CLI does
+  (`"\xff\x00"`), escaped, never raw, and for the same reasons (Q6.1).
+- **Monaco** is the editor that powers VS Code. It brings syntax colouring, history and
+  keyboard shortcuts, but weighs several megabytes. By default it would be loaded from a
+  public CDN. It should be bundled with the app instead, so the dashboard works offline and
+  doesn't tell a third party when it's used.
+
+### 7. Testing a web API
+
+Fastify can **inject** fake requests straight into the app, with no real network: fast and
+exact. The WebSocket, the origin checks and the rate maths are tested this way. The rate maths
+is a pure function from two snapshots to numbers, so it is tested without any server at all.
+
+## Decisions made
+
+Decided 22 Dec 2026, recorded in full in ADR-0011.
+
+| #   | Question  | Decision                                                                                                   |
+| --- | --------- | ---------------------------------------------------------------------------------------------------------- |
+| 1   | Shape     | One process, one port: the dashboard API serves the static Next.js export on `127.0.0.1:7380`              |
+| 2   | Live data | WebSocket push; the API reads `METRICS` once a second and computes rates and 10 s percentiles              |
+| 3   | Page      | Overview tiles, three charts, segments with a Compact button, and a Monaco console; Monaco bundled locally |
+| 4   | Console   | Any command except QUIT, defended: loopback only, JSON bodies only, `Origin` check, `Host` check           |
+
+## What the dashboard looks like
+
+Both screenshots come from the real build, with three clients writing and reading in a loop. In
+the console you can see:
+
+- a value with a zero byte and a `0xff` byte, shown escaped;
+- QUIT, refused;
+- the completion of `GET` as it's typed.
+
+The mouse is resting on the first chart, so its tooltip is showing.
+
+![The dashboard in light mode](images/stage8-dashboard-light.png)
+
+![The same page in dark mode](images/stage8-dashboard-dark.png)
+
+Some things to notice:
+
+- **The GET line is hidden under the SET line.** In this load every client does a SET, then a GET
+  of the same key, so the two rates are identical. The tooltip and the table still show both.
+  The chart isn't wrong; the traffic is.
+- **On disk 31.7 MiB, 1% live.** The load overwrites the same 1,500 keys again and again, so
+  nearly everything in the log is dead. This is exactly the case compaction exists for (Stage 4).
+- **Writes per commit 2.5.** Group commit (Stage 7) is at work: with 6 clients writing, each
+  fsync covers 2.5 writes on average.
+- **p99 4.4–4.8 ms, p50 1.5 ms**, over the last 10 seconds only. These are durable writes
+  (`sync: always`) on a laptop disk.
+
+## Code walkthrough
+
+| Part | File                                | Purpose                                                               |
+| ---- | ----------------------------------- | --------------------------------------------------------------------- |
+| API  | `dashboard-api/src/live.ts`         | Totals → rates and window percentiles (pure functions)                |
+| API  | `dashboard-api/src/poller.ts`       | Reads `METRICS` every second, keeps 5 minutes of history, fans out    |
+| API  | `dashboard-api/src/console.ts`      | Runs one typed command line, with the CLI's quoting and display rules |
+| API  | `dashboard-api/src/app.ts`          | The Fastify app: defences, routes, WebSocket, static files            |
+| API  | `dashboard-api/src/main.ts`         | `kvdb-dashboard`: command-line options, start, stop                   |
+| Web  | `dashboard-web/next.config.ts` etc. | Static export, Tailwind, TypeScript, the Monaco copy script           |
+| Web  | `dashboard-web/lib/*.ts`            | Formatting, chart rows, the live feed, the command API, history       |
+| Web  | `dashboard-web/components/*.tsx`    | Header, tiles, charts, segments, console                              |
+| Repo | ESLint, Prettier, CI, PDF script    | `.tsx` linted, generated files ignored, CI builds, journal images     |
+
+### Part 1: the dashboard API (`apps/dashboard-api`)
+
+A new folder, `apps/`, holds things you **run** rather than import. `packages/` holds libraries.
+The workspace (`pnpm-workspace.yaml`) already included `apps/*` from Stage 0.
+
+```json
+{
+  "name": "@kvdb/dashboard-api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "kvdb-dashboard": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "@kvdb/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@fastify/static": "^11.0.0",
+    "@fastify/websocket": "^11.3.8",
+    "@kvdb/cli": "workspace:*",
+    "@kvdb/client": "workspace:*",
+    "@kvdb/protocol": "workspace:*",
+    "fastify": "^5.12.10"
+  },
+  "devDependencies": {
+    "@kvdb/engine": "workspace:*",
+    "@kvdb/server": "workspace:*",
+    "@types/ws": "^8.18.2",
+    "ws": "^8.23.4"
+  }
+}
+```
+
+- **Dependencies:**
+  - `fastify`, the web server;
+  - `@fastify/websocket`, which adds WebSocket routes;
+  - `@fastify/static`, which serves the built page;
+  - our own `@kvdb/client`, used to talk to the database;
+  - `@kvdb/cli`, whose tokenizer and display rules are reused;
+  - `@kvdb/protocol`, for the reply types.
+- **Dev dependencies:** `@kvdb/engine` and `@kvdb/server`, so tests run a real database in the
+  same process, and `ws`, the WebSocket library that Fastify's test helper uses.
+- `exports` has the same `@kvdb/source` condition as every package (Stage 5). The web app uses it
+  to import this package's **types**.
+
+`tsconfig.json`, `tsconfig.build.json` and `vitest.config.ts` are copies of the server package's.
+
+### File 1: `dashboard-api/src/live.ts`
+
+```ts
+import type { MetricsReport } from "@kvdb/server";
+
+/**
+ * One METRICS reading and when it was taken. Everything in it is a total since the server
+ * started (Stage 7); this file turns consecutive readings into "what is happening now".
+ */
+export interface Reading {
+  /** Milliseconds since the epoch, on the dashboard API's clock. */
+  at: number;
+  metrics: MetricsReport;
+}
+
+/** Latency of the recent window, in microseconds. */
+export interface WindowLatency {
+  /** Commands in the window. */
+  count: number;
+  p50: number | null;
+  p99: number | null;
+}
+
+/** One point on the dashboard's charts: the state of the server at one moment. */
+export interface LivePoint {
+  at: number;
+  uptimeSeconds: number;
+  /** Commands per second since the previous reading, all commands together (METRICS excluded). */
+  opsPerSecond: number;
+  /** The same, per command. */
+  opsByCommand: Record<string, number>;
+  errorsPerSecond: number;
+  bytesInPerSecond: number;
+  bytesOutPerSecond: number;
+  /** Latency over the last `windowSeconds` (METRICS excluded). */
+  latency: WindowLatency;
+  /** The same, per command. */
+  latencyByCommand: Record<string, WindowLatency>;
+  /** How many seconds `latency` actually covers (less just after start or a restart). */
+  windowSeconds: number;
+  connections: number;
+  keys: number;
+  totalBytes: number;
+  liveBytes: number;
+  segments: MetricsReport["engine"]["segments"];
+  /** Group commits per second, and the average writes per commit, over the window. */
+  commitsPerSecond: number;
+  writesPerCommit: number | null;
+}
+
+/**
+ * The dashboard's own METRICS calls (one a second) would show up as traffic. They are left out
+ * of every total and chart, so watching doesn't change what is shown.
+ */
+const OWN_COMMAND = "METRICS";
+
+/** A bucket list as the server sends it: [upper edge in µs, count], edges ascending. */
+type Buckets = Array<[number, number]>;
+
+/** `later − earlier`, bucket by bucket: the histogram of what happened between two readings. */
+export function subtractBuckets(later: Buckets, earlier: Buckets | undefined): Buckets {
+  const before = new Map(earlier ?? []);
+  const out: Buckets = [];
+  for (const [edge, count] of later) {
+    const n = count - (before.get(edge) ?? 0);
+    if (n > 0) out.push([edge, n]);
+  }
+  return out;
+}
+
+/** Adds bucket lists together (e.g. every command's), keeping edges ascending. */
+export function addBuckets(lists: Buckets[]): Buckets {
+  const sum = new Map<number, number>();
+  for (const list of lists) for (const [edge, n] of list) sum.set(edge, (sum.get(edge) ?? 0) + n);
+  return [...sum].sort(([a], [b]) => a - b);
+}
+
+/**
+ * The value at percentile `p` of a bucket list: the upper edge of the bucket holding that rank,
+ * as the server's own histogram does (never below the truth, at most 10% above). The last bucket
+ * has no upper edge (Number.MAX_VALUE); for it, `max` (the largest value ever seen) is the best
+ * honest answer.
+ */
+export function bucketPercentile(buckets: Buckets, p: number, max: number): number | null {
+  const total = buckets.reduce((sum, [, n]) => sum + n, 0);
+  if (total === 0) return null;
+  const rank = Math.max(1, Math.ceil((p / 100) * total));
+  let seen = 0;
+  for (const [edge, n] of buckets) {
+    seen += n;
+    if (seen >= rank) return edge === Number.MAX_VALUE ? max : edge;
+  }
+  return max;
+}
+
+/**
+ * Turns METRICS readings into chart points. Keeps the last `windowSeconds` of readings: rates
+ * use the previous reading, recent latency uses the oldest one in the window.
+ */
+export class LiveTracker {
+  readonly #windowMs: number;
+  #readings: Reading[] = [];
+
+  constructor(windowSeconds = 10) {
+    this.#windowMs = windowSeconds * 1000;
+  }
+
+  /** Forget everything, e.g. after losing the connection to the server. */
+  reset(): void {
+    this.#readings = [];
+  }
+
+  add(reading: Reading): LivePoint {
+    const previous = this.#readings[this.#readings.length - 1];
+    // The server restarted: its totals began again from zero. Differences against older
+    // readings would be negative, so start over from this reading.
+    if (previous && restarted(previous.metrics, reading.metrics)) this.#readings = [];
+
+    this.#readings.push(reading);
+    // Keep the newest reading at least windowMs old (the window's start), drop older ones.
+    while (this.#readings.length > 2 && reading.at - this.#readings[1]!.at >= this.#windowMs) {
+      this.#readings.shift();
+    }
+    const last = this.#readings[this.#readings.length - 2]; // undefined for the first reading
+    const oldest = this.#readings[0]!;
+    return toPoint(reading, last, oldest === reading ? undefined : oldest);
+  }
+}
+
+function restarted(before: MetricsReport, after: MetricsReport): boolean {
+  if (after.uptimeSeconds < before.uptimeSeconds) return true;
+  // Also catch a restart within the same second: a total that went down.
+  return after.connections.accepted < before.connections.accepted;
+}
+
+function toPoint(
+  now: Reading,
+  previous: Reading | undefined,
+  windowStart: Reading | undefined,
+): LivePoint {
+  const m = now.metrics;
+  const seconds = previous ? (now.at - previous.at) / 1000 : 0;
+  const rate = (current: number, before: number | undefined): number =>
+    previous && seconds > 0 ? Math.max(0, current - (before ?? 0)) / seconds : 0;
+
+  const opsByCommand: Record<string, number> = {};
+  let ops = 0;
+  let errors = 0;
+  for (const [name, c] of Object.entries(m.commands)) {
+    if (name === OWN_COMMAND) continue;
+    const before = previous?.metrics.commands[name];
+    opsByCommand[name] = rate(c.calls, before?.calls);
+    ops += opsByCommand[name];
+    errors += rate(c.errors, before?.errors);
+  }
+
+  // Recent latency: histogram now, minus the histogram at the start of the window.
+  const latencyByCommand: Record<string, WindowLatency> = {};
+  const recent: Buckets[] = [];
+  let max = 0;
+  for (const [name, c] of Object.entries(m.commands)) {
+    if (name === OWN_COMMAND) continue;
+    const diff = windowStart
+      ? subtractBuckets(c.latency.buckets, windowStart.metrics.commands[name]?.latency.buckets)
+      : c.latency.buckets;
+    latencyByCommand[name] = windowLatency(diff, c.latency.max);
+    recent.push(diff);
+    max = Math.max(max, c.latency.max);
+  }
+
+  const commits = m.engine.commits;
+  const startCommits = windowStart?.metrics.engine.commits ?? { batches: 0, writes: 0 };
+  const batches = commits.batches - startCommits.batches;
+  const writes = commits.writes - startCommits.writes;
+  const windowSeconds = windowStart ? (now.at - windowStart.at) / 1000 : m.uptimeSeconds;
+
+  return {
+    at: now.at,
+    uptimeSeconds: m.uptimeSeconds,
+    opsPerSecond: ops,
+    opsByCommand,
+    errorsPerSecond: errors,
+    bytesInPerSecond: rate(m.bytes.received, previous?.metrics.bytes.received),
+    bytesOutPerSecond: rate(m.bytes.sent, previous?.metrics.bytes.sent),
+    latency: windowLatency(addBuckets(recent), max),
+    latencyByCommand,
+    windowSeconds,
+    connections: m.connections.open,
+    keys: m.engine.keys,
+    totalBytes: m.engine.totalBytes,
+    liveBytes: m.engine.liveBytes,
+    segments: m.engine.segments,
+    commitsPerSecond: windowSeconds > 0 ? batches / windowSeconds : 0,
+    writesPerCommit: batches > 0 ? writes / batches : null,
+  };
+}
+
+function windowLatency(buckets: Buckets, max: number): WindowLatency {
+  return {
+    count: buckets.reduce((sum, [, n]) => sum + n, 0),
+    p50: bucketPercentile(buckets, 50, max),
+    p99: bucketPercentile(buckets, 99, max),
+  };
+}
+```
+
+This is concept 3 as code, and it has no I/O at all: readings in, points out. That's why it can
+be tested with made-up numbers.
+
+- **`Reading`** is a `METRICS` report plus the time it arrived, on the API's own clock. Rates
+  divide by the time **between arrivals**, not by an assumed "1 second". If a poll is late (a
+  slow COMPACT, a busy laptop), the rate is still right.
+- **`subtractBuckets(later, earlier)`** is the histogram of what happened **between** two
+  snapshots. Both lists are `[upper edge, count]` pairs. The edges are the same in every
+  snapshot, because the server's buckets are fixed (Stage 7), so subtracting edge by edge is
+  exact. Only positive differences are kept, because an empty bucket isn't sent.
+- **`addBuckets`** merges every command's window into one histogram, for the overall p50 and p99.
+- **`bucketPercentile`** walks the buckets until the running count reaches the rank. It reports
+  that bucket's upper edge, the same rule as the server's own histogram: never below the truth,
+  at most 10% above it. The last bucket has no upper edge (`Number.MAX_VALUE`, Stage 7's
+  finding); for it, the command's maximum is reported.
+- **`OWN_COMMAND = "METRICS"`.** The dashboard reads `METRICS` once a second. Without this line,
+  an idle database would show "1 command/s", and the reading would change what it measures.
+- **`LiveTracker.add`** keeps a short list of readings, one window long.
+  - Rates use the **previous** reading.
+  - Window figures (latency, commits) use the **oldest** reading in the window.
+  - The `while` loop keeps one reading that is at least `windowSeconds` old, so the window
+    covers the full 10 seconds once there's enough history.
+  - Just after start, the window is shorter, and `windowSeconds` says how long it really is. The
+    tile shows "last 4 s" rather than pretending.
+- **`restarted`**: if uptime went down, or the accepted-connections total went down, the server
+  restarted. Its totals began again from zero, so the old readings are thrown away. The second
+  test catches a restart within the same second, when uptime alone hasn't changed.
+- **`toPoint`**:
+  - **Rates** are `max(0, now − before) / seconds`. The `max(0, …)` is a last guard; restart
+    detection is the real fix.
+  - **Commits per second and writes per commit** come from `db.stats().commits` over the window:
+    Stage 7's group commit counters, now visible live.
+  - **`writesPerCommit` is `null`** when there were no commits. The page shows "—", because
+    "0 writes per commit" would be a lie.
+
+### File 2: `dashboard-api/src/poller.ts`
+
+```ts
+import { KVClient } from "@kvdb/client";
+import type { MetricsReport } from "@kvdb/server";
+import { type LivePoint, LiveTracker } from "./live.js";
+
+/** Whether the dashboard can reach the database server right now. */
+export type ServerStatus =
+  { connected: true; address: string } | { connected: false; address: string; error: string };
+
+/** What the poller tells its subscribers (and the WebSocket sends to pages). */
+export type LiveEvent =
+  | { type: "point"; point: LivePoint; status: ServerStatus }
+  | { type: "status"; status: ServerStatus };
+
+export interface PollerOptions {
+  host: string;
+  port: number;
+  /** How often to read METRICS. Default 1000 ms. */
+  intervalMs?: number;
+  /** Points kept for pages that connect later: default 300 (5 minutes at 1 per second). */
+  historySize?: number;
+}
+
+/**
+ * Reads METRICS from the database server on a timer, turns the readings into points
+ * (LiveTracker), keeps a bounded history, and tells every subscriber. However many pages are
+ * open, the database gets one request per interval (fan-out, concept 1).
+ */
+export class MetricsPoller {
+  readonly #host: string;
+  readonly #port: number;
+  readonly #intervalMs: number;
+  readonly #historySize: number;
+  readonly #tracker = new LiveTracker();
+  readonly #listeners = new Set<(event: LiveEvent) => void>();
+  #history: LivePoint[] = [];
+  #client: KVClient | undefined;
+  #status: ServerStatus;
+  #timer: NodeJS.Timeout | undefined;
+  #running = false;
+  /** The tick in progress, so stop() can wait for it. */
+  #tick: Promise<void> = Promise.resolve();
+
+  constructor(options: PollerOptions) {
+    this.#host = options.host;
+    this.#port = options.port;
+    this.#intervalMs = options.intervalMs ?? 1000;
+    this.#historySize = options.historySize ?? 300;
+    this.#status = { connected: false, address: this.#address(), error: "not started" };
+  }
+
+  get status(): ServerStatus {
+    return this.#status;
+  }
+
+  /** The most recent points, oldest first. */
+  get history(): readonly LivePoint[] {
+    return this.#history;
+  }
+
+  /** Calls `listener` for every new point and status change. Returns the unsubscribe function. */
+  subscribe(listener: (event: LiveEvent) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  start(): void {
+    if (this.#running) return;
+    this.#running = true;
+    this.#schedule(0);
+  }
+
+  async stop(): Promise<void> {
+    this.#running = false;
+    clearTimeout(this.#timer);
+    await this.#tick;
+    await this.#client?.close().catch(() => undefined);
+    this.#client = undefined;
+  }
+
+  /**
+   * The next tick starts `delay` ms after the previous one FINISHED (setTimeout, not
+   * setInterval), so a slow server can never pile up overlapping requests.
+   */
+  #schedule(delay: number): void {
+    this.#timer = setTimeout(() => {
+      this.#tick = this.#poll().finally(() => {
+        if (this.#running) this.#schedule(this.#intervalMs);
+      });
+    }, delay);
+  }
+
+  async #poll(): Promise<void> {
+    try {
+      if (!this.#client?.isOpen) {
+        this.#client = await KVClient.connect({ host: this.#host, port: this.#port });
+      }
+      const metrics = checkMetrics(await this.#client.metrics());
+      const point = this.#tracker.add({ at: Date.now(), metrics });
+      this.#history.push(point);
+      if (this.#history.length > this.#historySize) this.#history.shift();
+      this.#setStatus({ connected: true, address: this.#address() }, false);
+      this.#emit({ type: "point", point, status: this.#status });
+    } catch (err) {
+      // Lost or never had the server: rates across the gap would be meaningless.
+      this.#tracker.reset();
+      const error = err instanceof Error ? err.message : String(err);
+      this.#setStatus({ connected: false, address: this.#address(), error }, true);
+    }
+  }
+
+  #setStatus(status: ServerStatus, announce: boolean): void {
+    const changed =
+      status.connected !== this.#status.connected ||
+      (!status.connected && !this.#status.connected && status.error !== this.#status.error);
+    this.#status = status;
+    if (changed && announce) this.#emit({ type: "status", status });
+  }
+
+  #emit(event: LiveEvent): void {
+    for (const listener of this.#listeners) {
+      try {
+        listener(event);
+      } catch {
+        // One broken subscriber must not stop the others.
+      }
+    }
+  }
+
+  #address(): string {
+    return `${this.#host}:${this.#port}`;
+  }
+}
+
+/**
+ * METRICS is JSON from the network: check the fields the dashboard relies on before trusting
+ * it, so a wrong server (or a future format change) gives a clear error, not a crash later.
+ */
+export function checkMetrics(value: unknown): MetricsReport {
+  const m = value as Partial<MetricsReport> | null;
+  const ok =
+    typeof m === "object" &&
+    m !== null &&
+    typeof m.uptimeSeconds === "number" &&
+    typeof m.commands === "object" &&
+    m.commands !== null &&
+    typeof m.connections?.open === "number" &&
+    typeof m.bytes?.received === "number" &&
+    typeof m.engine?.keys === "number" &&
+    Array.isArray(m.engine.segments) &&
+    typeof m.engine.commits?.batches === "number";
+  if (!ok) throw new Error("METRICS reply is not in the expected format");
+  return m as MetricsReport;
+}
+```
+
+- **One connection, one request per second, however many pages.** That is the fan-out of
+  concept 1. Each page subscribes; the poller calls every subscriber with each new point.
+- **`setTimeout` chained, not `setInterval`.** The next poll is scheduled when the previous one
+  **finishes**. With `setInterval`, a server that takes 3 s to answer would have three requests
+  waiting on one connection, and they'd all come back at once.
+- **`stop()` waits for the tick in progress** (`#tick`) before closing the client. Otherwise a
+  poll could still be running after `app.close()` and touch a closed connection: in tests, that
+  shows up as an error after the test has finished.
+- **On any failure:**
+  - the tracker is reset, because a rate across a gap of unknown length would be meaningless;
+  - the status becomes "not connected" with the error message.
+
+  The next tick tries to connect again, so when the server comes back the dashboard recovers
+  by itself. A test stops the server and starts it again on the same port.
+
+- **`#setStatus(…, announce)`**: a `status` event is only sent when the status **changes**.
+  "Still down, same error" once a second is noise. While connected, every `point` event carries
+  the status anyway.
+- **One broken subscriber can't stop the others** (`try`/`catch` in `#emit`).
+- **`checkMetrics`.** The reply is JSON from the network. If the port belongs to some other
+  program, or a future server changes the format, the dashboard reports "not in the expected
+  format" rather than crashing on `undefined.open` three functions later. Validate at the
+  boundary; trust inside it.
+
+### File 3: `dashboard-api/src/console.ts`
+
+```ts
+import { TokenizeError, formatHuman, tokenize } from "@kvdb/cli";
+import { ConnectionError, KVClient, ServerError } from "@kvdb/client";
+import type { RespValue } from "@kvdb/protocol";
+
+/** A reply, ready for the page: how to show it, and the raw bytes of a value. */
+export interface ConsoleReply {
+  kind: RespValue["kind"];
+  /** As kvdb-cli shows it at a terminal: labelled, with non-printable bytes escaped. */
+  display: string;
+  /** For a value: its exact bytes, base64-encoded (for copying or downloading). */
+  base64?: string;
+}
+
+export type ConsoleResult =
+  | { ok: true; command: string; reply: ConsoleReply }
+  /** `sent`: whether the command may have reached the server (see Stage 6, Q6.3). */
+  | { ok: false; error: string; sent: "no" | "maybe"; status: 400 | 502 };
+
+/** Commands the console refuses, and why. */
+const REFUSED: Readonly<Record<string, string>> = {
+  QUIT: "QUIT would only close the dashboard's own connection to the server",
+};
+
+/**
+ * Runs commands typed in the dashboard's console, over its own connection to the database
+ * server. Separate from the metrics poller's connection, so a slow command (COMPACT on a big
+ * database) can't delay the charts: replies on one connection come back in order.
+ */
+export class ConsoleRunner {
+  readonly #host: string;
+  readonly #port: number;
+  #client: KVClient | undefined;
+  /** A connection being opened: commands arriving meanwhile share it instead of opening more. */
+  #connecting: Promise<KVClient> | undefined;
+
+  constructor(host: string, port: number) {
+    this.#host = host;
+    this.#port = port;
+  }
+
+  /** Runs one line, typed with the CLI's quoting rules (Stage 6). */
+  async run(line: string): Promise<ConsoleResult> {
+    let args: Buffer[];
+    try {
+      args = tokenize(line);
+    } catch (err) {
+      if (!(err instanceof TokenizeError)) throw err;
+      return { ok: false, error: err.message, sent: "no", status: 400 };
+    }
+    if (args.length === 0) return { ok: false, error: "empty command", sent: "no", status: 400 };
+    const name = args[0]!.toString("utf8").toUpperCase();
+    const refused = REFUSED[name];
+    if (refused) return { ok: false, error: refused, sent: "no", status: 400 };
+
+    let client: KVClient;
+    try {
+      client = await this.#connected();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        error: `could not connect to ${this.#host}:${this.#port}: ${reason}; the command was not sent`,
+        sent: "no",
+        status: 502,
+      };
+    }
+
+    let reply: RespValue;
+    try {
+      reply = await client.command(...args);
+    } catch (err) {
+      if (err instanceof ServerError) {
+        reply = { kind: "error", message: err.message };
+      } else if (err instanceof ConnectionError) {
+        return {
+          ok: false,
+          error: `connection lost: ${err.message}. The command may or may not have run`,
+          sent: "maybe",
+          status: 502,
+        };
+      } else {
+        throw err;
+      }
+    }
+    return { ok: true, command: name, reply: toConsoleReply(reply, name) };
+  }
+
+  /** The open connection, opening one if needed (reconnects after the server restarts). */
+  async #connected(): Promise<KVClient> {
+    if (this.#client?.isOpen) return this.#client;
+    if (this.#connecting === undefined) {
+      this.#connecting = KVClient.connect({ host: this.#host, port: this.#port });
+      this.#connecting
+        .then((client) => (this.#client = client))
+        .catch(() => undefined)
+        .finally(() => (this.#connecting = undefined));
+    }
+    return this.#connecting;
+  }
+
+  async close(): Promise<void> {
+    await this.#client?.close().catch(() => undefined);
+    this.#client = undefined;
+  }
+}
+
+export function toConsoleReply(reply: RespValue, command: string): ConsoleReply {
+  const out: ConsoleReply = { kind: reply.kind, display: formatHuman(reply, command) };
+  if (reply.kind === "bulk" && reply.value !== null) out.base64 = reply.value.toString("base64");
+  return out;
+}
+```
+
+- **The CLI's tokenizer and display rules are reused** (`tokenize`, `formatHuman` from
+  `@kvdb/cli`). So `SET k "a b"` means exactly what it means in `kvdb-cli`, and a reply looks the
+  same. Binary values are escaped (`"a\x00\xffb"`) for the reasons of Q6.1. The exact bytes come
+  along as base64.
+- **A separate connection from the poller.** Replies on one connection come back in order. A
+  COMPACT on a large database typed into the console would otherwise hold back the next METRICS
+  reading, and the charts would freeze.
+- **`#connecting` is shared.** If two commands arrive while the connection is being opened, both
+  wait for the same connection rather than opening two.
+- **`sent: "no" | "maybe"`**, Stage 6's rule (Q6.3) carried over:
+  - an error **before** sending (bad quoting, no connection) means the command certainly didn't
+    run;
+  - a connection lost **after** sending means it may have run.
+
+  The page tells the user which, so they don't blindly retry a SET or DEL.
+
+- **QUIT is refused.** It would close the console's own connection to the server, which is
+  confusing and useless here. Everything else is allowed, decision 4.
+- **Status codes:** 400 for the user's mistake, 502 ("bad gateway") when the database couldn't
+  be reached. 502 is the standard code for "I'm a proxy and the thing behind me failed".
+
+### File 4: `dashboard-api/src/app.ts`
+
+```ts
+import { existsSync } from "node:fs";
+import fastifyStatic from "@fastify/static";
+import fastifyWebsocket from "@fastify/websocket";
+import Fastify, { type FastifyInstance } from "fastify";
+import { ConsoleRunner } from "./console.js";
+import { type LiveEvent, MetricsPoller } from "./poller.js";
+
+export interface DashboardOptions {
+  /** The database server to watch. */
+  serverHost: string;
+  serverPort: number;
+  /**
+   * The origins (scheme://host:port) whose pages may use this API, e.g. the dashboard's own
+   * address. Requests from any other origin are refused (concept 4).
+   */
+  allowedOrigins: readonly string[];
+  /** The built web app (apps/dashboard-web/out), served at "/". Optional: API only without it. */
+  webRoot?: string;
+  /** How often to read METRICS. Default 1000 ms. */
+  pollIntervalMs?: number;
+  /** Fastify's request log. Default off. */
+  logger?: boolean;
+}
+
+/** The longest console line accepted, in characters. Values are limited to 1 MiB anyway. */
+const MAX_LINE = 1024 * 1024;
+
+/**
+ * The dashboard's web server (ADR-0011): the page, its JSON API and its WebSocket, on one origin.
+ * It is a client of the database server, like kvdb-cli.
+ */
+export async function buildApp(options: DashboardOptions): Promise<FastifyInstance> {
+  const allowedOrigins = new Set(options.allowedOrigins);
+  // The Host header a browser sends for each allowed origin ("127.0.0.1:7380").
+  const allowedHosts = new Set([...allowedOrigins].map((origin) => new URL(origin).host));
+
+  const app = Fastify({
+    logger: options.logger ?? false,
+    bodyLimit: MAX_LINE + 1024,
+    // By default Fastify "coerces" body fields to the schema's types: { line: 5 } would become
+    // "5" and run. An API that executes commands should refuse wrong input, not repair it.
+    ajv: { customOptions: { coerceTypes: false } },
+  });
+
+  // Fastify accepts text/plain bodies by default. A cross-site page can POST text/plain without
+  // asking permission first (a "simple" request), so only JSON is accepted (concept 4).
+  app.removeContentTypeParser("text/plain");
+
+  app.addHook("onRequest", async (request, reply) => {
+    // Origin: set by the browser on cross-site requests, POSTs and WebSocket upgrades; pages
+    // can't fake it. A foreign origin is refused before anything runs. (No Origin at all means
+    // a non-browser client such as curl, which can't be tricked into anything by a website.)
+    const origin = request.headers.origin;
+    if (origin !== undefined && !allowedOrigins.has(origin)) {
+      return reply.code(403).send({ error: `origin ${origin} is not allowed` });
+    }
+    // Host: defends against DNS rebinding, where a hostile domain is pointed at 127.0.0.1 so
+    // the browser thinks its requests are same-origin (and sends no Origin header on GETs).
+    const host = request.headers.host;
+    if (host === undefined || !allowedHosts.has(host)) {
+      return reply.code(403).send({ error: `host ${host ?? "(none)"} is not allowed` });
+    }
+  });
+
+  const poller = new MetricsPoller({
+    host: options.serverHost,
+    port: options.serverPort,
+    ...(options.pollIntervalMs !== undefined ? { intervalMs: options.pollIntervalMs } : {}),
+  });
+  const runner = new ConsoleRunner(options.serverHost, options.serverPort);
+  app.addHook("onReady", async () => poller.start());
+  app.addHook("onClose", async () => {
+    await poller.stop();
+    await runner.close();
+  });
+
+  app.get("/api/health", async () => ({ ok: true, server: poller.status }));
+
+  /** Everything a page needs to draw itself at once: status and the recent history. */
+  app.get("/api/live", async () => ({ status: poller.status, history: poller.history }));
+
+  app.post<{ Body: { line: string } }>(
+    "/api/command",
+    {
+      schema: {
+        body: {
+          type: "object",
+          required: ["line"],
+          additionalProperties: false,
+          properties: { line: { type: "string", maxLength: MAX_LINE } },
+        },
+      },
+    },
+    async (request, reply) => {
+      const result = await runner.run(request.body.line);
+      if (!result.ok) return reply.code(result.status).send(result);
+      return result;
+    },
+  );
+
+  // Live updates. On connect: the status and history; then every new point or status change.
+  await app.register(fastifyWebsocket);
+  app.get("/api/live/ws", { websocket: true }, (socket) => {
+    const send = (message: unknown): void => {
+      // Skip a client that is behind on reading (over 1 MiB queued) instead of buffering more.
+      if (socket.readyState === socket.OPEN && socket.bufferedAmount < 1024 * 1024) {
+        socket.send(JSON.stringify(message));
+      }
+    };
+    send({ type: "hello", status: poller.status, history: poller.history });
+    const unsubscribe = poller.subscribe((event: LiveEvent) => send(event));
+    socket.on("close", unsubscribe);
+    socket.on("error", unsubscribe);
+  });
+
+  if (options.webRoot !== undefined && existsSync(options.webRoot)) {
+    await app.register(fastifyStatic, { root: options.webRoot, prefix: "/" });
+  } else {
+    app.get("/", async (_request, reply) =>
+      reply
+        .type("text/plain")
+        .send("kvdb dashboard API. Build the web app (pnpm build) to get the page here.\n"),
+    );
+  }
+
+  return app;
+}
+```
+
+`buildApp` creates the Fastify app without listening on a port. Tests use it through `inject`
+(concept 7); `main.ts` calls `listen`.
+
+**The defences, in order (concept 4, ADR-0011):**
+
+1. **`coerceTypes: false`.** Fastify validates bodies with a JSON schema, and by default it
+   "helpfully" converts types: `{"line": 5}` became the string `"5"` and **ran**. This was
+   found by a test written to check that a wrong type is refused. An API that executes commands
+   should refuse bad input, not repair it.
+2. **`removeContentTypeParser("text/plain")`.** Fastify parses `text/plain` out of the box. That
+   is exactly the content type a page on **another** site can send with a plain HTML form,
+   without the browser asking anyone's permission first. Without a parser, such a request gets
+   **415 Unsupported Media Type** before any route runs.
+3. **The `Origin` check, on every request** (`onRequest` runs before any handler, including
+   the WebSocket upgrade):
+   - Browsers add `Origin` to cross-site requests, to every POST and to WebSocket handshakes,
+     and page scripts can't change it.
+   - A foreign origin gets 403 before anything runs.
+   - **No `Origin` at all is allowed.** That is curl, a script, a test: programs the user ran
+     themselves. A website can't make the browser leave the header out.
+4. **The `Host` check, against DNS rebinding:**
+   - An attacker's domain `evil.example` first resolves to their server, which serves a page.
+     Then they switch its DNS to `127.0.0.1`.
+   - The page's requests to `evil.example:7380` now reach **our** API. The browser thinks they
+     are same-origin, so a GET may carry no `Origin` header.
+   - The `Host` header still says `evil.example:7380`, so the API compares it with its own
+     names. `allowedHosts` is derived from `allowedOrigins`, so the two lists can't disagree.
+
+**The routes:**
+
+| Route                   | What it does                                                                     |
+| ----------------------- | -------------------------------------------------------------------------------- |
+| `GET /api/health`       | `{ ok, server }`: is the API up, and can it reach the database                   |
+| `GET /api/live`         | The status and the whole history, for anything that prefers polling              |
+| `POST /api/command`     | `{ "line": "SET a 1" }` → `ConsoleResult`, validated by the schema               |
+| `GET /api/live/ws`      | WebSocket: a `hello` with status and history, then every point and status change |
+| `/` and everything else | The built page (`@fastify/static`), or a short text note if it hasn't been built |
+
+- **`bufferedAmount < 1 MiB`.** A page in a background tab, or on a slow link, may not read its
+  WebSocket. Sending anyway would queue data in the API's memory without limit. This is the same
+  backpressure lesson as Stage 5, on a different socket. The page loses a point, and the next
+  `hello` (after a reconnect) gives it the full history back.
+- **`socket.on("close", unsubscribe)`**: without it, every page ever opened would stay
+  subscribed. That would leak memory and add work every second.
+- **`onReady` starts the poller, `onClose` stops it** and the console's connection. Tests call
+  `app.close()` and nothing is left running.
+
+### File 5: `dashboard-api/src/main.ts`
+
+```ts
+#!/usr/bin/env node
+// Runs the dashboard: node apps/dashboard-api/dist/main.js [--port 7380] [--server-port 7379]
+// then open http://127.0.0.1:7380
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { buildApp } from "./app.js";
+
+const { values } = parseArgs({
+  options: {
+    host: { type: "string", default: "127.0.0.1" },
+    port: { type: "string", default: "7380" },
+    "server-host": { type: "string", default: "127.0.0.1" },
+    "server-port": { type: "string", default: "7379" },
+    // The built page. Default: the web app's export next to this package in the repository.
+    web: { type: "string" },
+    // Extra origins allowed to use the API, e.g. http://localhost:3000 for `next dev`.
+    "allow-origin": { type: "string", multiple: true, default: [] },
+  },
+});
+
+function port(name: string, text: string): number {
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`--${name} must be a number from 1 to 65535, got "${text}"`);
+  }
+  return n;
+}
+
+const listenPort = port("port", values.port);
+const here = path.dirname(fileURLToPath(import.meta.url));
+const webRoot = values.web ?? path.resolve(here, "../../dashboard-web/out");
+
+// The page's own origin, by both names a browser may use for this machine.
+const host = values.host;
+const allowedOrigins = [
+  `http://${host}:${listenPort}`,
+  ...(host === "127.0.0.1" ? [`http://localhost:${listenPort}`] : []),
+  ...values["allow-origin"],
+];
+
+if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+  console.warn(
+    `warning: listening on ${host}. The dashboard has no login: anyone who can reach this ` +
+      `address can run commands on the database.`,
+  );
+}
+
+const app = await buildApp({
+  serverHost: values["server-host"],
+  serverPort: port("server-port", values["server-port"]),
+  allowedOrigins,
+  webRoot,
+});
+await app.listen({ host, port: listenPort });
+console.log(`kvdb dashboard on http://${host}:${listenPort}`);
+console.log(`watching kvdb server at ${values["server-host"]}:${values["server-port"]}`);
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    app.close().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    );
+  });
+}
+```
+
+- **Defaults:** listens on `127.0.0.1:7380` and watches `127.0.0.1:7379`, so with a local server,
+  `node apps/dashboard-api/dist/main.js` is all you need.
+- **Allowed origins:** the address it listens on, plus `localhost` under the same port, because
+  a browser may call this machine either name, and they are different origins. Extra origins
+  are added with `--allow-origin` (for `next dev`, see Part 2).
+- **It warns when told to listen on anything but loopback.** There is no login: anyone who can
+  reach the port can run commands. Making that loud is cheaper than adding authentication in
+  this stage (ADR-0011, consequences).
+- **The page is found next to the API** (`../../dashboard-web/out` from `dist/`), or wherever
+  `--web` says.
+- **SIGINT and SIGTERM close the app cleanly**: the poller stops, connections close. Docker
+  (Stage 9) stops containers with SIGTERM.
+
+### File 6: `dashboard-api/src/index.ts`
+
+```ts
+export { buildApp, type DashboardOptions } from "./app.js";
+export { ConsoleRunner, type ConsoleReply, type ConsoleResult, toConsoleReply } from "./console.js";
+export {
+  LiveTracker,
+  type LivePoint,
+  type Reading,
+  type WindowLatency,
+  addBuckets,
+  bucketPercentile,
+  subtractBuckets,
+} from "./live.js";
+export { MetricsPoller, type LiveEvent, type ServerStatus, checkMetrics } from "./poller.js";
+```
+
+The web app imports these **types** (`LivePoint`, `LiveEvent`, `ServerStatus`, `ConsoleResult`).
+If the API's message shape changes, the page stops type-checking, instead of silently drawing
+`undefined`.
+
+### Part 2: the web app (`apps/dashboard-web`)
+
+```json
+{
+  "name": "@kvdb/dashboard-web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/copy-monaco.mjs && next dev",
+    "build": "node scripts/copy-monaco.mjs && next build",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@monaco-editor/react": "4.7.0",
+    "monaco-editor": "0.58.0",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "recharts": "3.11.3"
+  },
+  "devDependencies": {
+    "@kvdb/dashboard-api": "workspace:*",
+    "@tailwindcss/postcss": "4.3.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "tailwindcss": "4.3.5"
+  }
+}
+```
+
+- **Versions are pinned exactly** (no `^`): `next` 16.5.3, `react` 19.3.1, `recharts` 3.11.3,
+  `monaco-editor` 0.58.0, `tailwindcss` 4.3.5. A front-end build pulls in hundreds of
+  transitive packages, and an exact pin plus the lockfile makes the export reproducible.
+- **`build` copies Monaco first, then runs `next build`.** `dev` does the same, so the editor
+  works in development too.
+- **`@kvdb/dashboard-api` is a dev dependency for its types only.** Nothing from it is bundled
+  into the page: every import of it is `import type`, which TypeScript erases.
+- `pnpm install` prints a warning that it can't create the `kvdb-dashboard` command for this
+  package until the API is built. That is harmless: the web app never runs it.
+
+### File 7: `dashboard-web/next.config.ts`
+
+```ts
+import type { NextConfig } from "next";
+
+/** Where `next dev` forwards /api while developing (the dashboard API's default address). */
+const API_ORIGIN = process.env.KVDB_DASHBOARD_API ?? "http://127.0.0.1:7380";
+
+const config: NextConfig = {
+  // `next build` writes plain HTML, CSS and JS to out/. The dashboard API serves those files
+  // itself, so the whole dashboard is one process on one port (ADR-0011).
+  output: "export",
+  // Static files have no server to add security headers, and nothing here needs Next's
+  // image optimiser (it needs a server).
+  images: { unoptimized: true },
+  reactStrictMode: true,
+  poweredByHeader: false,
+  // next dev would otherwise write an AGENTS.md (notes for AI coding tools) into this folder.
+  agentRules: false,
+  experimental: { agentUpgrade: false },
+};
+
+// Rewrites need a Next server, so they only exist in `next dev`: there the page is served on
+// port 3000 and its /api calls are forwarded to the API, keeping them same-origin.
+if (process.env.NODE_ENV === "development") {
+  config.rewrites = async () => [
+    { source: "/api/:path*", destination: `${API_ORIGIN}/api/:path*` },
+  ];
+}
+
+export default config;
+```
+
+- **`output: "export"`** (concept 5): `next build` writes HTML, CSS and JS into `out/`. There is
+  no Next server in production; Fastify serves the files.
+- **`images: { unoptimized: true }`**: Next's image optimiser needs a server. There are no images
+  besides the icon anyway.
+- **Rewrites only in `next dev`.** In development the page is served by Next on port 3000 with
+  hot reload. Its `/api/command` calls are forwarded to the API on 7380, so they are still
+  same-origin from the browser's point of view. The API must accept the dev origin, so it's
+  started with `--allow-origin http://localhost:3000`. The WebSocket goes to the API directly
+  (`NEXT_PUBLIC_API_ORIGIN`). The README has the two commands.
+- **`agentRules: false`**: `next dev` writes an `AGENTS.md` (notes for AI coding tools) into the
+  app folder unless told not to. It is generated, not ours, so it's switched off.
+
+### File 8: `dashboard-web/tsconfig.json`, `postcss.config.mjs`, `vitest.config.ts`
+
+```json
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // The browser, not Node: DOM types, JSX, and a bundler (Next) doing module resolution.
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "declaration": false,
+    "sourceMap": false,
+    "allowJs": false,
+    "resolveJsonModule": true,
+    "incremental": true,
+    // Types only: the page imports the wire format (LivePoint, ConsoleResult...) from the
+    // dashboard API's source, so the two can't drift apart. Nothing from it is bundled.
+    "customConditions": ["@kvdb/source"],
+    "types": ["node"],
+    "plugins": [{ "name": "next" }]
+  },
+  "include": ["next-env.d.ts", "app", "components", "lib", "test", ".next/types/**/*.ts"],
+  "exclude": ["node_modules", "out"]
+}
+```
+
+The base config is for Node. The browser needs:
+
+- `DOM` types (`window`, `WebSocket`, `MessageEvent`);
+- `jsx: "react-jsx"`;
+- `moduleResolution: "Bundler"`. Next resolves imports like a bundler, so `./lib/format` without
+  `.js` is fine here, unlike in the Node packages.
+
+Every strict flag of the base, including `exactOptionalPropertyTypes`, still applies. It forced
+one change: Recharts' tooltip props had to be typed with Recharts' own type rather than a
+narrower one.
+
+The `next` plugin and `.next/types` give type-checking of Next's own conventions. A fresh clone
+has neither `next-env.d.ts` nor `.next/` (both generated). `pnpm typecheck` was run in exactly
+that state to make sure CI passes before anything is built.
+
+```js
+export default {
+  plugins: { "@tailwindcss/postcss": {} },
+};
+```
+
+Tailwind 4 is a PostCSS plugin. There is no `tailwind.config.js` any more: the theme lives in
+CSS (`@theme`, File 10).
+
+```ts
+import { defineProject } from "vitest/config";
+
+export default defineProject({
+  // Only the pure helpers in lib/ are tested here (formatting, chart series). The components
+  // are checked by hand in a browser against a running server (see the journal, Stage 8).
+  test: {
+    name: "dashboard-web",
+    include: ["test/**/*.test.ts"],
+  },
+});
+```
+
+Only `lib/` is unit-tested. Components were checked in a real browser against a real server
+(Results, below).
+
+### File 9: `dashboard-web/scripts/copy-monaco.mjs` and `.gitignore`
+
+```js
+// Copies Monaco's prebuilt files into public/monaco/vs, so the console's editor loads from the
+// dashboard itself and never from a CDN: the dashboard works offline, and no third-party
+// script runs on a page that can send commands to the database (ADR-0011).
+import { cp, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const app = join(dirname(fileURLToPath(import.meta.url)), "..");
+// monaco-editor is a direct dependency, so pnpm links it into this app's node_modules. (Its
+// package.json "exports" hides package.json itself, so require.resolve can't be used to find it.)
+const source = join(app, "node_modules", "monaco-editor", "min", "vs");
+const target = join(app, "public", "monaco", "vs");
+
+await rm(target, { recursive: true, force: true });
+await cp(source, target, { recursive: true });
+console.log("copied monaco-editor/min/vs to public/monaco/vs");
+```
+
+Monaco is 18 MiB of JavaScript, CSS, fonts and language workers. `@monaco-editor/react` loads it
+at run time with an AMD loader, by default from the jsDelivr CDN.
+
+- **Pointing it at `/monaco/vs`** (File 21, `loader.config`) and copying the files there keeps
+  the dashboard working **offline**.
+- It also keeps **third-party code off a page that can run database commands.** A compromised
+  CDN file would run with the page's origin, and the Origin check would let it through.
+- The copy runs before every build and every `next dev`. The 18 MiB stays out of git.
+- Monaco's `package.json` `exports` field hides `package.json` itself, so
+  `require.resolve("monaco-editor/package.json")` fails. The script finds the package through
+  the app's own `node_modules` link instead.
+
+```
+# Build output and the copied editor files (scripts/copy-monaco.mjs makes them).
+out/
+public/monaco/
+next-env.d.ts
+```
+
+### File 10: `dashboard-web/app/globals.css`
+
+```css
+@import "tailwindcss";
+
+/*
+ * Design tokens. Every colour on the page is one of these roles, so light and dark mode swap in
+ * one place. Values: the dataviz reference palette (categorical slots 1-4, validated for colour-
+ * blind separation in both modes, in this order), its chart chrome and its status steps.
+ * Dark mode is its own selected steps, not an automatic inversion.
+ */
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --ink: #191919;
+  --ink-2: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11, 11, 11, 0.1);
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+  --dead: #c2c2c2;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #191919;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255, 255, 255, 0.1);
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --series-3: #00a888;
+    --series-4: #d28e05;
+    --good: #0aac23;
+    --warning: #fbb315;
+    --critical: #dc3c3d;
+    --dead: #474747;
+  }
+}
+
+@theme inline {
+  --color-page: var(--page);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-grid: var(--grid);
+  --color-line: var(--border);
+  --color-series-1: var(--series-1);
+  --color-series-2: var(--series-2);
+  --color-good: var(--good);
+  --color-warning: var(--warning);
+  --color-critical: var(--critical);
+  --color-dead: var(--dead);
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+body {
+  background: var(--page);
+  color: var(--ink);
+}
+```
+
+Every colour on the page is a **role** (surface, ink, grid, series 1–4, good, critical), defined
+once for light and once for dark.
+
+- **Series 1–4** are the first four slots of the dataviz reference palette: blue, orange, aqua,
+  yellow. They were chosen and **validated** so neighbouring series stay distinguishable for the
+  common kinds of colour blindness, in both modes.
+- **Dark mode is chosen, not computed.** Each dark colour is its own step, tuned for the dark
+  surface. Inverting the light colours would give muddy or glaring results.
+- **Status colours (good, warning, critical) are separate** from the series colours. A red
+  "critical" never looks like a data series, and a status is always shown with an icon and a
+  label too (File 14).
+- **`@theme inline`** turns the roles into Tailwind classes (`bg-surface`, `text-ink-2`,
+  `bg-series-1`). Components never contain a hex code. Recharts gets the same roles as
+  `var(--series-1)`, so the charts switch modes with the page.
+
+### File 11: `dashboard-web/app/layout.tsx` and `app/page.tsx`
+
+```tsx
+import type { Metadata } from "next";
+import type { ReactNode } from "react";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "kvdb dashboard",
+  description: "Live view of a kvdb server: traffic, latency, storage and a command console.",
+};
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <html lang="en">
+      <body className="font-sans antialiased">{children}</body>
+    </html>
+  );
+}
+```
+
+```tsx
+"use client";
+
+import { Console } from "../components/Console";
+import { Charts } from "../components/Charts";
+import { Header } from "../components/Header";
+import { Segments } from "../components/Segments";
+import { Tiles } from "../components/Tiles";
+import { useLive } from "../lib/live";
+
+/**
+ * The whole dashboard is this one page. It is exported as static HTML; everything live comes in
+ * over the WebSocket after it loads (useLive), so the page itself never changes.
+ */
+export default function Page() {
+  const live = useLive();
+  const latest = live.points.at(-1);
+  return (
+    <main className="mx-auto flex max-w-7xl flex-col gap-6 p-6">
+      <Header link={live.link} status={live.status} latest={latest} />
+      <Tiles latest={latest} />
+      <Charts points={live.points} />
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Segments latest={latest} />
+        <Console />
+      </div>
+    </main>
+  );
+}
+```
+
+- **`"use client"`**: the page holds state and a WebSocket, so it runs in the browser (concept 5).
+  At build time Next still renders it once to HTML (the empty state: "—" everywhere), so the
+  page shows its layout immediately while the JavaScript loads.
+- **The whole page has one source of data**, `useLive()`, passed down as props. Tiles, charts
+  and segments always show the same moment. Only the console and the Compact button make their
+  own requests.
+- `app/icon.svg` is the tab icon. Next turns it into a `<link rel="icon">` (without it, the first smoke test
+  logged one 404 on every load, gone once the icon was added).
+
+### File 12: `dashboard-web/lib/format.ts`
+
+```ts
+/**
+ * How numbers are written on the dashboard. Pure functions, so they are unit-tested
+ * (test/format.test.ts) and the page, the tiles and the chart tooltips all agree.
+ */
+
+/** Shown wherever there is no value yet (no traffic in the window, server down). */
+export const NO_VALUE = "—";
+
+/** 0.4 → "0.4", 950 → "950", 18_412 → "18.4k", 2_500_000 → "2.5M". */
+export function formatCount(n: number): string {
+  if (!Number.isFinite(n)) return NO_VALUE;
+  const abs = Math.abs(n);
+  if (abs >= 1e9) return `${trim(n / 1e9)}G`;
+  if (abs >= 1e6) return `${trim(n / 1e6)}M`;
+  if (abs >= 1e3) return `${trim(n / 1e3)}k`;
+  if (abs >= 100 || Number.isInteger(n)) return String(Math.round(n));
+  return trim(n);
+}
+
+/** Bytes in binary units, as the engine's own sizes (4 MiB batches, 64 MiB segments). */
+export function formatBytes(n: number): string {
+  if (!Number.isFinite(n)) return NO_VALUE;
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = n;
+  let unit = 0;
+  while (Math.abs(value) >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return unit === 0 ? `${Math.round(value)} B` : `${trim(value)} ${units[unit]}`;
+}
+
+/** A latency in microseconds (the server's histogram unit): "830 µs", "1.25 ms", "2.1 s". */
+export function formatMicros(us: number | null): string {
+  if (us === null || !Number.isFinite(us)) return NO_VALUE;
+  if (us < 1000) return `${Math.round(us)} µs`;
+  if (us < 1e6) return `${trim(us / 1000, us < 10_000 ? 2 : 1)} ms`;
+  return `${trim(us / 1e6)} s`;
+}
+
+/** Uptime, two largest units: "42s", "5m 3s", "2h 5m", "3d 4h". */
+export function formatUptime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return NO_VALUE;
+  const s = Math.floor(seconds);
+  const days = Math.floor(s / 86_400);
+  const hours = Math.floor((s % 86_400) / 3600);
+  const minutes = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${secs}s`;
+  return `${secs}s`;
+}
+
+/** part / whole as a whole-number percentage; NO_VALUE when whole is 0. */
+export function formatPercent(part: number, whole: number): string {
+  if (whole <= 0 || !Number.isFinite(part / whole)) return NO_VALUE;
+  return `${Math.round((part / whole) * 100)}%`;
+}
+
+/** A clock time for chart axes and tooltips: "14:03:27". */
+export function formatClock(at: number): string {
+  const d = new Date(at);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+}
+
+/** At most `digits` decimals, without trailing zeros: 18.40 → "18.4", 2.00 → "2". */
+function trim(n: number, digits = 1): string {
+  return String(Number(n.toFixed(digits)));
+}
+```
+
+- **One place for number formatting**, so a tile, a chart axis and a tooltip can never disagree
+  about what "1.2k" means.
+- **`formatBytes` uses binary units** (KiB, MiB): the engine's limits are binary (1 MiB values,
+  4 MiB batches, 64 MiB segments). "4 MB" for 4,194,304 bytes would be off by 5%.
+- **`formatMicros`** receives microseconds, the server's histogram unit. Below 10 ms it shows two
+  decimals ("1.25 ms"), because the difference between 1.2 and 1.25 ms matters there. Above, one.
+- **`NO_VALUE` ("—")** for anything not measured yet. Showing `0` for "no data" is a classic
+  dashboard lie: an empty latency window doesn't mean commands took 0 µs.
+
+### File 13: `dashboard-web/lib/series.ts`
+
+```ts
+import type { LivePoint } from "@kvdb/dashboard-api";
+
+/**
+ * Turns the live points into the rows the charts draw. Pure functions: tested in
+ * test/series.test.ts.
+ */
+
+/**
+ * The command series on the ops/s chart. Each command keeps its colour for good (colour follows
+ * the entity, never its rank), so the three that carry the data have their own line and every
+ * other command (PING, EXISTS, STATS, COMPACT, unknown names) is folded into "Other".
+ */
+export const COMMAND_SERIES = ["GET", "SET", "DEL", "Other"] as const;
+export type CommandSeries = (typeof COMMAND_SERIES)[number];
+
+export type OpsRow = { at: number } & Record<CommandSeries, number>;
+
+export function opsRows(points: readonly LivePoint[]): OpsRow[] {
+  return points.map((point) => {
+    const row: OpsRow = { at: point.at, GET: 0, SET: 0, DEL: 0, Other: 0 };
+    for (const [command, rate] of Object.entries(point.opsByCommand)) {
+      const series: CommandSeries =
+        command === "GET" || command === "SET" || command === "DEL" ? command : "Other";
+      row[series] += rate;
+    }
+    return row;
+  });
+}
+
+/** Types, not interfaces: a chart takes any row of numbers, which only a type alias satisfies. */
+
+/** Latency in µs; null where the window had no commands (drawn as a gap, not as zero). */
+export type LatencyRow = {
+  at: number;
+  p50: number | null;
+  p99: number | null;
+};
+
+export function latencyRows(points: readonly LivePoint[]): LatencyRow[] {
+  return points.map((point) => ({ at: point.at, p50: point.latency.p50, p99: point.latency.p99 }));
+}
+
+export type TrafficRow = {
+  at: number;
+  in: number;
+  out: number;
+};
+
+export function trafficRows(points: readonly LivePoint[]): TrafficRow[] {
+  return points.map((point) => ({
+    at: point.at,
+    in: point.bytesInPerSecond,
+    out: point.bytesOutPerSecond,
+  }));
+}
+```
+
+- **GET, SET, DEL, Other.** The server has nine command names. Nine lines on one small chart is
+  spaghetti, and the palette's validated order guarantees distinct colours only for the first
+  few. The three that carry the data get their own line; PING, EXISTS, STATS, COMPACT and
+  unknown names are added into **Other**.
+- **The colour follows the command, never its rank.** GET is always blue, even in a minute with
+  no GETs. If colours were assigned by "busiest first", a chart could repaint GET orange when SET
+  overtook it, and the reader would misread the change.
+- **`null` stays `null`** in latency rows. Recharts draws a **gap**, and a gap correctly says
+  "no commands in this window". A zero would draw a line at 0 µs that never happened.
+- **`type`, not `interface`**, for the row shapes. The chart component accepts "any object of
+  numbers" (an index signature). A type alias satisfies that, but an interface doesn't. This
+  was found by the compiler.
+
+### File 14: `dashboard-web/lib/live.ts`
+
+```ts
+"use client";
+
+import { useEffect, useState } from "react";
+import type { LiveEvent, LivePoint, ServerStatus } from "@kvdb/dashboard-api";
+
+/** Points kept in the page: 5 minutes at one a second, the same as the API's history. */
+export const HISTORY_SIZE = 300;
+
+/** What the API sends on the WebSocket: a hello with the history, then live events. */
+type Message = { type: "hello"; status: ServerStatus; history: LivePoint[] } | LiveEvent;
+
+/** The page's link to the dashboard API (not the API's link to the database: that's `status`). */
+export type Link = "connecting" | "open" | "closed";
+
+export interface LiveState {
+  link: Link;
+  /** The database server as the API last saw it; null until the first message. */
+  status: ServerStatus | null;
+  /** Oldest first, at most HISTORY_SIZE. */
+  points: LivePoint[];
+}
+
+/** Adds one message to the state. Pure, so it is tested without a WebSocket. */
+export function applyMessage(state: LiveState, message: Message): LiveState {
+  switch (message.type) {
+    case "hello":
+      return { ...state, status: message.status, points: message.history.slice(-HISTORY_SIZE) };
+    case "point":
+      return {
+        ...state,
+        status: message.status,
+        points: [...state.points, message.point].slice(-HISTORY_SIZE),
+      };
+    case "status":
+      return { ...state, status: message.status };
+  }
+}
+
+/**
+ * The WebSocket's address. Same origin by default, so in production it goes to the process that
+ * served the page. NEXT_PUBLIC_API_ORIGIN points it elsewhere, for `next dev` (see README).
+ */
+function socketUrl(): string {
+  const origin = process.env.NEXT_PUBLIC_API_ORIGIN ?? window.location.origin;
+  const url = new URL("/api/live/ws", origin);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.toString();
+}
+
+/**
+ * Subscribes to the live feed. Reconnects after a drop, waiting 1 s, then 2 s, up to 10 s; the
+ * hello on reconnect brings the history back, so nothing is stitched together by hand.
+ */
+export function useLive(): LiveState {
+  const [state, setState] = useState<LiveState>({ link: "connecting", status: null, points: [] });
+
+  useEffect(() => {
+    let socket: WebSocket | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delay = 1000;
+    let stopped = false;
+
+    const connect = () => {
+      setState((s) => ({ ...s, link: "connecting" }));
+      socket = new WebSocket(socketUrl());
+      socket.onopen = () => {
+        delay = 1000;
+        setState((s) => ({ ...s, link: "open" }));
+      };
+      socket.onmessage = (event: MessageEvent<string>) => {
+        const message = JSON.parse(event.data) as Message;
+        setState((s) => applyMessage(s, message));
+      };
+      socket.onclose = () => {
+        if (stopped) return;
+        setState((s) => ({ ...s, link: "closed" }));
+        retry = setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 10_000);
+      };
+    };
+
+    connect();
+    return () => {
+      stopped = true;
+      clearTimeout(retry);
+      socket?.close();
+    };
+  }, []);
+
+  return state;
+}
+```
+
+- **`applyMessage` is pure**, so it is tested without a WebSocket:
+  - `hello` **replaces** the points, so a reconnect brings the full history without stitching
+    old and new together by hand;
+  - `point` appends;
+  - `status` changes only the status.
+- **`HISTORY_SIZE = 300`** caps memory, however long the tab stays open (concept 6). It matches
+  the API's own history.
+- **`useLive`** opens the WebSocket in a `useEffect` and closes it in the cleanup.
+  - **Reconnects** wait 1 s, then 2, 4, 8, and at most 10 s: **exponential backoff**. If the API
+    is down, hundreds of open tabs don't hammer it every second.
+  - **`link` is separate from `status`.** "I can't reach the dashboard API" and "the API can't
+    reach the database" are different problems with different fixes. The header names the
+    right one.
+- **In development, React runs every effect twice** (Strict Mode), to catch effects that don't
+  clean up. The first WebSocket is closed before it opens, and the browser logs a warning about
+  it. That is expected, and doesn't happen in the production build.
+
+### File 15: `dashboard-web/lib/api.ts`
+
+```ts
+import type { ConsoleResult } from "@kvdb/dashboard-api";
+
+/**
+ * Runs one command line through the dashboard API. Always resolves: a failure to reach the API
+ * comes back as an error result too, so the console has one shape to show.
+ *
+ * The body is JSON (Content-Type application/json). That is part of the defence against other
+ * websites (ADR-0011): a page on another site can only send JSON here after a CORS preflight,
+ * which this API never approves.
+ */
+export async function runCommand(line: string): Promise<ConsoleResult> {
+  try {
+    const response = await fetch("/api/command", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ line }),
+    });
+    const body = (await response.json()) as ConsoleResult | { error: string; message?: string };
+    if ("ok" in body) return body;
+    // Fastify's own errors (validation, 403, 413) have no `ok`: the command was not run.
+    return { ok: false, error: body.message ?? body.error, sent: "no", status: 400 };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `dashboard API unreachable: ${(error as Error).message}`,
+      sent: "maybe",
+      status: 502,
+    };
+  }
+}
+```
+
+- **`Content-Type: application/json`** is what keeps the defence of `app.ts` from getting in our
+  own way. Our page sends JSON from the same origin, so no preflight is needed, and the API
+  accepts it.
+- **Every outcome comes back as a `ConsoleResult`**, so the console has a single shape to
+  display:
+  - Fastify's own errors (schema, 403, 413) have no `ok` field. They are turned into "not run".
+  - A `fetch` that throws means the API itself is unreachable: "maybe sent".
+
+### File 16: `dashboard-web/lib/commands.ts`
+
+```ts
+/**
+ * The server's commands, for the console's highlighting and completion (the server's own list
+ * is in packages/server/src/commands.ts). QUIT is left out: the dashboard refuses it.
+ */
+export const COMMANDS = [
+  "PING",
+  "GET",
+  "SET",
+  "DEL",
+  "EXISTS",
+  "STATS",
+  "COMPACT",
+  "METRICS",
+] as const;
+
+/** Splits what was typed into the lines to run: blank lines skipped, order kept. */
+export function commandLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+}
+
+/**
+ * Command history, as a shell keeps it: Up goes back, Down comes forward, and coming forward past
+ * the newest entry gives back what was being typed before Up was first pressed.
+ */
+export class History {
+  readonly #entries: string[] = [];
+  readonly #limit: number;
+  /** Position while browsing: entries.length means "not browsing". */
+  #cursor = 0;
+  #draft = "";
+
+  constructor(limit = 100) {
+    this.#limit = limit;
+  }
+
+  /** Records a line that was run (repeats of the previous line are kept once). */
+  add(line: string): void {
+    if (this.#entries.at(-1) !== line) this.#entries.push(line);
+    if (this.#entries.length > this.#limit) this.#entries.shift();
+    this.#cursor = this.#entries.length;
+    this.#draft = "";
+  }
+
+  /** The older entry, or undefined at the oldest. `current` is what the editor holds now. */
+  back(current: string): string | undefined {
+    if (this.#cursor === 0) return undefined;
+    if (this.#cursor === this.#entries.length) this.#draft = current;
+    this.#cursor--;
+    return this.#entries[this.#cursor];
+  }
+
+  /** The newer entry; past the newest, the draft. Undefined when not browsing. */
+  forward(): string | undefined {
+    if (this.#cursor >= this.#entries.length) return undefined;
+    this.#cursor++;
+    return this.#cursor === this.#entries.length ? this.#draft : this.#entries[this.#cursor];
+  }
+}
+```
+
+- **`COMMANDS`** is a short list for highlighting and completion. It is a copy of the server's
+  list, which is a small duplication. Importing `@kvdb/cli` into the browser instead would pull
+  in Node's `net` and `readline`.
+- **`commandLines`**: Shift+Enter makes several lines, and each line is one command, run in
+  order. Blank lines are skipped.
+- **`History`** behaves like a shell's:
+  - Up goes back, and Down comes forward.
+  - The line you were typing before pressing Up (the **draft**) comes back when you go forward
+    past the newest entry.
+  - Repeating the same command twice records it once, and the list is capped at 100.
+
+### File 17: `dashboard-web/components/Card.tsx`, `StatusBadge.tsx`, `Header.tsx`
+
+```tsx
+import type { ReactNode } from "react";
+
+/** The panel every section sits in: surface colour, hairline border, a title and an aside. */
+export function Card(props: { title: string; aside?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="rounded-lg border border-line bg-surface p-4">
+      <div className="mb-3 flex items-baseline justify-between gap-4">
+        <h2 className="text-sm font-semibold">{props.title}</h2>
+        {props.aside !== undefined && <div className="text-xs text-ink-2">{props.aside}</div>}
+      </div>
+      {props.children}
+    </section>
+  );
+}
+```
+
+```tsx
+/**
+ * A state shown as icon + label, never colour alone: the icon's shape differs per state
+ * (filled dot, hollow ring, cross), so the badge reads the same without colour vision.
+ */
+export type State = "good" | "pending" | "critical";
+
+const ICON: Record<State, { glyph: string; color: string }> = {
+  good: { glyph: "●", color: "text-good" },
+  pending: { glyph: "○", color: "text-warning" },
+  critical: { glyph: "✕", color: "text-critical" },
+};
+
+export function StatusBadge(props: { state: State; label: string }) {
+  const icon = ICON[props.state];
+  return (
+    <span className="inline-flex items-center gap-1.5 text-sm">
+      <span aria-hidden className={icon.color}>
+        {icon.glyph}
+      </span>
+      <span>{props.label}</span>
+    </span>
+  );
+}
+```
+
+**Icon + label, never colour alone.** About 1 in 12 men has some colour vision deficiency, and a
+green dot and a red dot can look identical to them. Each state has its own **shape** (●, ○, ✕)
+and words. The colour helps but isn't needed.
+
+```tsx
+import type { LivePoint, ServerStatus } from "@kvdb/dashboard-api";
+import { formatUptime } from "../lib/format";
+import type { Link } from "../lib/live";
+import { StatusBadge } from "./StatusBadge";
+
+/**
+ * Two links can fail, and the header says which: page → dashboard API (the WebSocket), and
+ * dashboard API → database server (`status`, from the poller).
+ */
+export function Header(props: {
+  link: Link;
+  status: ServerStatus | null;
+  latest: LivePoint | undefined;
+}) {
+  const { link, status, latest } = props;
+  let badge;
+  if (link !== "open" || status === null) {
+    badge =
+      link === "closed" ? (
+        <StatusBadge state="critical" label="Dashboard API unreachable, retrying" />
+      ) : (
+        <StatusBadge state="pending" label="Connecting to the dashboard API" />
+      );
+  } else if (status.connected) {
+    badge = <StatusBadge state="good" label={`Connected to ${status.address}`} />;
+  } else {
+    badge = <StatusBadge state="critical" label={`${status.address} down: ${status.error}`} />;
+  }
+
+  return (
+    <header className="flex flex-wrap items-baseline justify-between gap-3">
+      <h1 className="text-xl font-semibold">kvdb</h1>
+      <div className="flex flex-wrap items-baseline gap-4">
+        {badge}
+        {status?.connected === true && latest !== undefined && (
+          <span className="text-sm text-ink-2">up {formatUptime(latest.uptimeSeconds)}</span>
+        )}
+      </div>
+    </header>
+  );
+}
+```
+
+The header shows one of four messages, from the two links of `lib/live.ts`:
+
+- connecting to the dashboard API;
+- API unreachable, retrying;
+- connected to the database, with its address;
+- the database is down, with the error.
+
+Uptime is shown only while connected. An uptime from before a disconnect would be stale.
+
+### File 18: `dashboard-web/components/Tiles.tsx`
+
+```tsx
+import type { LivePoint } from "@kvdb/dashboard-api";
+import { NO_VALUE, formatBytes, formatCount, formatMicros, formatPercent } from "../lib/format";
+
+/** A headline number: label, value, and one line of context. */
+function Tile(props: { label: string; value: string; detail: string }) {
+  return (
+    <div className="rounded-lg border border-line bg-surface p-4">
+      <div className="text-xs text-ink-2">{props.label}</div>
+      <div className="mt-1 text-2xl font-semibold">{props.value}</div>
+      <div className="mt-1 text-xs text-ink-2">{props.detail}</div>
+    </div>
+  );
+}
+
+/** The KPI row: what is happening right now, one number each. */
+export function Tiles(props: { latest: LivePoint | undefined }) {
+  const p = props.latest;
+  const window = p === undefined ? "" : `last ${Math.round(p.windowSeconds)} s`;
+  return (
+    <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
+      <Tile
+        label="Commands / s"
+        value={p ? formatCount(p.opsPerSecond) : NO_VALUE}
+        detail={p ? `${formatCount(p.errorsPerSecond)} errors / s` : NO_VALUE}
+      />
+      <Tile
+        label="p99 latency"
+        value={p ? formatMicros(p.latency.p99) : NO_VALUE}
+        detail={p ? `p50 ${formatMicros(p.latency.p50)}, ${window}` : NO_VALUE}
+      />
+      <Tile
+        label="Connections"
+        value={p ? formatCount(p.connections) : NO_VALUE}
+        detail="open now"
+      />
+      <Tile label="Keys" value={p ? formatCount(p.keys) : NO_VALUE} detail="live in the index" />
+      <Tile
+        label="On disk"
+        value={p ? formatBytes(p.totalBytes) : NO_VALUE}
+        detail={p ? `${formatPercent(p.liveBytes, p.totalBytes)} live` : NO_VALUE}
+      />
+      <Tile
+        label="Writes per commit"
+        value={p?.writesPerCommit != null ? p.writesPerCommit.toFixed(1) : NO_VALUE}
+        detail={p ? `${formatCount(p.commitsPerSecond)} commits / s, ${window}` : NO_VALUE}
+      />
+    </div>
+  );
+}
+```
+
+A single current value is a **stat tile**, not a chart: label, number, one line of context. The
+context matters as much as the number:
+
+- p99 comes with p50 and the window it covers ("last 10 s");
+- disk size comes with the live percentage, which tells you whether compaction would help;
+- writes per commit comes with commits per second.
+
+### File 19: `dashboard-web/components/TimeChart.tsx` and `Charts.tsx`
+
+```tsx
+"use client";
+
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  type TooltipContentProps,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { formatClock } from "../lib/format";
+import { Card } from "./Card";
+
+export interface Series {
+  key: string;
+  label: string;
+  /** A CSS colour, normally a categorical slot: "var(--series-1)". */
+  color: string;
+}
+
+type Row = { at: number } & Record<string, number | null>;
+
+/** A short stroke of the series colour: the key used in the legend and the tooltip. */
+function LineKey(props: { color: string }) {
+  return (
+    <span
+      aria-hidden
+      className="inline-block h-0.5 w-3 rounded-full"
+      style={{ background: props.color }}
+    />
+  );
+}
+
+/**
+ * One line chart over time, as every chart on the page is drawn: one y axis, 2 px lines, no
+ * dots, recessive grid, a legend of line keys, a crosshair tooltip listing every series at the
+ * hovered time, and a table of the latest values (so nothing needs hovering to be read).
+ */
+export function TimeChart(props: {
+  title: string;
+  aside?: string;
+  rows: Row[];
+  series: Series[];
+  format: (value: number) => string;
+}) {
+  const { rows, series, format } = props;
+
+  const tooltip = ({ active, payload, label }: TooltipContentProps) => {
+    if (active !== true || payload.length === 0) return null;
+    return (
+      <div className="rounded-md border border-line bg-surface px-3 py-2 text-xs shadow-sm">
+        <div className="mb-1 text-ink-2">{formatClock(Number(label))}</div>
+        {series.map((s) => {
+          const value = payload.find((item) => item.dataKey === s.key)?.value;
+          return (
+            <div key={s.key} className="flex items-center gap-2">
+              <LineKey color={s.color} />
+              <span className="font-semibold">
+                {typeof value === "number" ? format(value) : "—"}
+              </span>
+              <span className="text-ink-2">{s.label}</span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const latest = rows.slice(-10).reverse();
+
+  return (
+    <Card title={props.title} aside={props.aside}>
+      <div className="mb-2 flex flex-wrap gap-4 text-xs text-ink-2">
+        {series.map((s) => (
+          <span key={s.key} className="inline-flex items-center gap-1.5">
+            <LineKey color={s.color} />
+            {s.label}
+          </span>
+        ))}
+      </div>
+      <div className="h-56">
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={rows} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
+            <CartesianGrid vertical={false} stroke="var(--grid)" />
+            <XAxis
+              dataKey="at"
+              type="number"
+              scale="time"
+              domain={["dataMin", "dataMax"]}
+              tickFormatter={formatClock}
+              tick={{ fill: "var(--ink-2)", fontSize: 11 }}
+              stroke="var(--axis)"
+              minTickGap={40}
+            />
+            <YAxis
+              tickFormatter={format}
+              tick={{ fill: "var(--ink-2)", fontSize: 11 }}
+              stroke="var(--axis)"
+              width={76}
+              allowDecimals={false}
+            />
+            <Tooltip
+              content={tooltip}
+              cursor={{ stroke: "var(--axis)", strokeWidth: 1 }}
+              isAnimationActive={false}
+            />
+            {series.map((s) => (
+              <Line
+                key={s.key}
+                dataKey={s.key}
+                name={s.label}
+                stroke={s.color}
+                strokeWidth={2}
+                dot={false}
+                activeDot={{ r: 4, stroke: "var(--surface)", strokeWidth: 2 }}
+                isAnimationActive={false}
+                connectNulls={false}
+              />
+            ))}
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+      <details className="mt-2 text-xs">
+        <summary className="cursor-pointer text-ink-2">Table (latest 10)</summary>
+        <table className="mt-2 w-full tabular-nums">
+          <thead className="text-ink-2">
+            <tr>
+              <th className="text-left font-normal">Time</th>
+              {series.map((s) => (
+                <th key={s.key} className="text-right font-normal">
+                  {s.label}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {latest.map((row) => (
+              <tr key={row.at}>
+                <td>{formatClock(row.at)}</td>
+                {series.map((s) => {
+                  const value = row[s.key];
+                  return (
+                    <td key={s.key} className="text-right">
+                      {typeof value === "number" ? format(value) : "—"}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    </Card>
+  );
+}
+```
+
+All three charts are drawn by this one component, so they all follow the same rules:
+
+- **One y axis per chart.** Commands per second, microseconds and bytes are different units.
+  Putting two on one chart with two scales (a "dual axis") lets the reader see correlations that
+  are only an artefact of how each axis was scaled. So: three charts.
+- **2 px lines, no dots, light horizontal grid only.** The data is the ink; the frame recedes.
+- **The legend uses short line strokes** (the same mark as the data), above the plot.
+- **The tooltip follows a vertical crosshair** that snaps to the nearest second, and lists
+  **every** series at that moment. You aim at a time, not at a 2-pixel line. Values come first in
+  bold, names after: by the time you hover, you know the series and want the number.
+- **"Table (latest 10)"** under each chart. Everything a tooltip shows is also readable without
+  a mouse, for keyboards, screen readers, and anyone who wants exact numbers.
+- **`isAnimationActive={false}`**: a chart that animates every second never settles.
+- **`connectNulls={false}`**: gaps stay gaps (File 13).
+- **`scale="time"`, `domain={["dataMin", "dataMax"]}`**: the x axis is real time, so a missing
+  second (a slow poll) shows as a wider step, not a squeezed one.
+- **Y axis `width={76}`.** It was 64 at first, and "781.3 KiB" wrapped onto two lines with the
+  top one cut off. The journal's screenshot showed it, which is the reason to look at the result
+  and not only at the tests.
+
+```tsx
+"use client";
+
+import type { LivePoint } from "@kvdb/dashboard-api";
+import { formatBytes, formatCount, formatMicros } from "../lib/format";
+import { latencyRows, opsRows, trafficRows } from "../lib/series";
+import { TimeChart } from "./TimeChart";
+
+/**
+ * The three charts over the last 5 minutes. Each has one y axis: ops, latency and bytes are
+ * different units, so they are three charts, never one chart with two scales.
+ */
+export function Charts(props: { points: readonly LivePoint[] }) {
+  const { points } = props;
+  return (
+    <div className="grid gap-6 lg:grid-cols-3">
+      <TimeChart
+        title="Commands per second"
+        aside="by command, METRICS excluded"
+        rows={opsRows(points)}
+        series={[
+          { key: "GET", label: "GET", color: "var(--series-1)" },
+          { key: "SET", label: "SET", color: "var(--series-2)" },
+          { key: "DEL", label: "DEL", color: "var(--series-3)" },
+          { key: "Other", label: "Other", color: "var(--series-4)" },
+        ]}
+        format={formatCount}
+      />
+      <TimeChart
+        title="Latency"
+        aside="over the last 10 s"
+        rows={latencyRows(points)}
+        series={[
+          { key: "p50", label: "p50", color: "var(--series-1)" },
+          { key: "p99", label: "p99", color: "var(--series-2)" },
+        ]}
+        format={formatMicros}
+      />
+      <TimeChart
+        title="Network"
+        aside="bytes per second"
+        rows={trafficRows(points)}
+        series={[
+          { key: "in", label: "In", color: "var(--series-1)" },
+          { key: "out", label: "Out", color: "var(--series-2)" },
+        ]}
+        format={formatBytes}
+      />
+    </div>
+  );
+}
+```
+
+### File 20: `dashboard-web/components/Segments.tsx`
+
+```tsx
+"use client";
+
+import { useState } from "react";
+import type { LivePoint } from "@kvdb/dashboard-api";
+import { runCommand } from "../lib/api";
+import { formatBytes, formatPercent } from "../lib/format";
+import { Card } from "./Card";
+
+type Outcome = { state: "idle" } | { state: "running" } | { state: "done"; text: string };
+
+/** The result COMPACT sends back (Stage 4), shown after the button is pressed. */
+interface CompactionResult {
+  segmentsCompacted: number;
+  bytesBefore: number;
+  bytesAfter: number;
+}
+
+/**
+ * The engine's segment files: size, and how much of each is still live (dead bytes are
+ * overwritten or deleted records that compaction would reclaim). The Compact button runs COMPACT
+ * through the same console endpoint as a typed command.
+ */
+export function Segments(props: { latest: LivePoint | undefined }) {
+  const [outcome, setOutcome] = useState<Outcome>({ state: "idle" });
+  const segments = props.latest?.segments ?? [];
+  const largest = Math.max(1, ...segments.map((s) => s.bytes));
+
+  async function compact() {
+    setOutcome({ state: "running" });
+    const result = await runCommand("COMPACT");
+    if (!result.ok) {
+      setOutcome({ state: "done", text: `Failed: ${result.error}` });
+    } else if (result.reply.kind === "error") {
+      setOutcome({ state: "done", text: result.reply.display });
+    } else {
+      const r = JSON.parse(result.reply.display) as CompactionResult;
+      setOutcome({
+        state: "done",
+        text:
+          r.segmentsCompacted === 0
+            ? "Nothing to compact: only the active segment exists."
+            : `Compacted ${r.segmentsCompacted} segment(s): ${formatBytes(r.bytesBefore)} → ${formatBytes(r.bytesAfter)}`,
+      });
+    }
+  }
+
+  return (
+    <Card
+      title="Segments"
+      aside={
+        <button
+          type="button"
+          onClick={() => void compact()}
+          disabled={outcome.state === "running" || props.latest === undefined}
+          className="rounded-md border border-line px-3 py-1 text-xs font-medium text-ink hover:bg-grid disabled:opacity-50"
+        >
+          {outcome.state === "running" ? "Compacting…" : "Compact"}
+        </button>
+      }
+    >
+      <div className="mb-2 flex gap-4 text-xs text-ink-2">
+        <span className="inline-flex items-center gap-1.5">
+          <span aria-hidden className="inline-block h-2.5 w-2.5 rounded-sm bg-series-1" />
+          Live
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span aria-hidden className="inline-block h-2.5 w-2.5 rounded-sm bg-dead" />
+          Dead
+        </span>
+      </div>
+      <table className="w-full text-sm tabular-nums">
+        <thead className="text-xs text-ink-2">
+          <tr>
+            <th className="text-left font-normal">Segment</th>
+            <th className="text-right font-normal">Size</th>
+            <th className="text-right font-normal">Live</th>
+            <th className="w-1/2 font-normal" />
+          </tr>
+        </thead>
+        <tbody>
+          {segments.map((s) => {
+            const live = (s.liveBytes / largest) * 100;
+            const dead = ((s.bytes - s.liveBytes) / largest) * 100;
+            return (
+              <tr key={s.id}>
+                <td className="py-1">
+                  {s.id}
+                  {s.active && <span className="ml-2 text-xs text-ink-2">active</span>}
+                </td>
+                <td className="text-right">{formatBytes(s.bytes)}</td>
+                <td className="text-right">{formatPercent(s.liveBytes, s.bytes)}</td>
+                <td className="pl-4">
+                  {/* Live then dead, scaled to the largest segment, with a 2 px gap between. */}
+                  <div className="flex h-2.5 gap-0.5" title={`${formatBytes(s.liveBytes)} live`}>
+                    {live > 0 && (
+                      <div className="rounded-sm bg-series-1" style={{ width: `${live}%` }} />
+                    )}
+                    {dead > 0 && (
+                      <div className="rounded-sm bg-dead" style={{ width: `${dead}%` }} />
+                    )}
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {segments.length === 0 && <p className="text-sm text-ink-2">No data yet.</p>}
+      {outcome.state === "done" && <p className="mt-3 text-xs text-ink-2">{outcome.text}</p>}
+    </Card>
+  );
+}
+```
+
+- **One row per segment file:** its size, its live percentage, and a bar. The bars are scaled to
+  the **largest** segment, so their lengths are comparable between rows. Live is blue, dead is
+  grey, with a 2 px gap between them.
+- **Compact** runs `COMPACT` through the same `/api/command` as the console, so it goes through
+  the same defences and there's no second code path.
+- The reply is the engine's `CompactionResult` as JSON (Stage 4), shown as a sentence:
+  - "Compacted 3 segment(s): 120 MiB → 2 MiB";
+  - or "Nothing to compact: only the active segment exists". Compaction never touches the
+    segment being written (Stage 4), so a database with a single segment has nothing to compact,
+    however dead it is.
+
+### File 21: `dashboard-web/components/Console.tsx`
+
+```tsx
+"use client";
+
+import Editor, { type Monaco, type OnMount, loader } from "@monaco-editor/react";
+import type { ConsoleResult } from "@kvdb/dashboard-api";
+import type * as MonacoApi from "monaco-editor";
+import { useEffect, useRef, useState } from "react";
+import { runCommand } from "../lib/api";
+import { COMMANDS, History, commandLines } from "../lib/commands";
+import { Card } from "./Card";
+
+// Load the editor from this site (public/monaco, copied by scripts/copy-monaco.mjs), never from
+// a CDN: no third-party script on a page that can run database commands (ADR-0011).
+loader.config({ paths: { vs: "/monaco/vs" } });
+
+interface Entry {
+  id: number;
+  input: string;
+  result: ConsoleResult | "running";
+}
+
+/** A minimal language for the editor: the command word highlighted, quoted strings coloured. */
+function registerLanguage(monaco: Monaco): void {
+  if (monaco.languages.getLanguages().some((l: { id: string }) => l.id === "kvdb")) return;
+  monaco.languages.register({ id: "kvdb" });
+  monaco.languages.setMonarchTokensProvider("kvdb", {
+    ignoreCase: true,
+    keywords: [...COMMANDS],
+    tokenizer: {
+      root: [
+        [/^\s*[a-z]+/, { cases: { "@keywords": "keyword", "@default": "identifier" } }],
+        [/"([^"\\]|\\.)*"/, "string"],
+        [/'[^']*'/, "string"],
+      ],
+    },
+  });
+  monaco.languages.registerCompletionItemProvider("kvdb", {
+    provideCompletionItems: (model: MonacoApi.editor.ITextModel, position: MonacoApi.Position) => {
+      const word = model.getWordUntilPosition(position);
+      const before = model.getLineContent(position.lineNumber).slice(0, word.startColumn - 1);
+      if (before.trim() !== "") return { suggestions: [] }; // commands only as the first word
+      const range = {
+        startLineNumber: position.lineNumber,
+        endLineNumber: position.lineNumber,
+        startColumn: word.startColumn,
+        endColumn: word.endColumn,
+      };
+      return {
+        suggestions: COMMANDS.map((name) => ({
+          label: name,
+          kind: monaco.languages.CompletionItemKind.Keyword,
+          insertText: name,
+          range,
+        })),
+      };
+    },
+  });
+}
+
+/**
+ * Editor themes: Monaco's own, with the background set to the card's surface colour
+ * (globals.css), so the editor sits in the page instead of on a grey box.
+ */
+function defineThemes(monaco: Monaco): void {
+  monaco.editor.defineTheme("kvdb-light", {
+    base: "vs",
+    inherit: true,
+    rules: [],
+    colors: { "editor.background": "#ffffff" },
+  });
+  monaco.editor.defineTheme("kvdb-dark", {
+    base: "vs-dark",
+    inherit: true,
+    rules: [],
+    colors: { "editor.background": "#191919" },
+  });
+}
+
+/** Follows the system's light or dark setting, as the rest of the page does. */
+function useEditorTheme(): string {
+  const [dark, setDark] = useState(false);
+  useEffect(() => {
+    const query = window.matchMedia("(prefers-color-scheme: dark)");
+    setDark(query.matches);
+    const onChange = (event: MediaQueryListEvent) => setDark(event.matches);
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+  return dark ? "kvdb-dark" : "kvdb-light";
+}
+
+/**
+ * The command console. Enter runs (Shift+Enter adds a line; each line is one command, run in
+ * order), Up and Down walk the history. Replies are shown as kvdb-cli shows them: labelled, with
+ * unprintable bytes escaped. React puts them in the page as text, never as HTML.
+ */
+export function Console() {
+  const theme = useEditorTheme();
+  const [entries, setEntries] = useState<Entry[]>([]);
+  const history = useRef(new History());
+  const nextId = useRef(0);
+  const log = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    log.current?.scrollTo({ top: log.current.scrollHeight });
+  }, [entries]);
+
+  async function run(text: string): Promise<void> {
+    for (const line of commandLines(text)) {
+      history.current.add(line);
+      const id = nextId.current++;
+      setEntries((all) => [...all, { id, input: line, result: "running" }]);
+      const result = await runCommand(line);
+      setEntries((all) => all.map((e) => (e.id === id ? { ...e, result } : e)));
+      // The API or the server is unreachable: the next lines would fail the same way.
+      if (!result.ok && result.status === 502) break;
+    }
+  }
+
+  const onMount: OnMount = (editor, monaco) => {
+    registerLanguage(monaco);
+    const model = editor.getModel();
+    if (model) monaco.editor.setModelLanguage(model, "kvdb");
+    editor.focus();
+
+    const setText = (text: string) => {
+      editor.setValue(text);
+      const last = editor.getModel()?.getLineCount() ?? 1;
+      editor.setPosition({
+        lineNumber: last,
+        column: editor.getModel()?.getLineMaxColumn(last) ?? 1,
+      });
+    };
+    // Every key binding waits while the completion list is open: there Enter and the arrows
+    // belong to the list.
+    const precondition = "!suggestWidgetVisible";
+    editor.addAction({
+      id: "kvdb.run",
+      label: "Run",
+      keybindings: [monaco.KeyCode.Enter],
+      precondition,
+      run: () => {
+        const text = editor.getValue();
+        if (commandLines(text).length === 0) return;
+        editor.setValue("");
+        void run(text);
+      },
+    });
+    editor.addAction({
+      id: "kvdb.historyBack",
+      label: "Previous command",
+      keybindings: [monaco.KeyCode.UpArrow],
+      precondition,
+      run: () => {
+        if ((editor.getPosition()?.lineNumber ?? 1) > 1) {
+          editor.trigger("keyboard", "cursorUp", null);
+          return;
+        }
+        const previous = history.current.back(editor.getValue());
+        if (previous !== undefined) setText(previous);
+      },
+    });
+    editor.addAction({
+      id: "kvdb.historyForward",
+      label: "Next command",
+      keybindings: [monaco.KeyCode.DownArrow],
+      precondition,
+      run: () => {
+        const line = editor.getPosition()?.lineNumber ?? 1;
+        if (line < (editor.getModel()?.getLineCount() ?? 1)) {
+          editor.trigger("keyboard", "cursorDown", null);
+          return;
+        }
+        const next = history.current.forward();
+        if (next !== undefined) setText(next);
+      },
+    });
+  };
+
+  return (
+    <Card
+      title="Console"
+      aside={
+        <button type="button" onClick={() => setEntries([])} className="hover:text-ink">
+          Clear
+        </button>
+      }
+    >
+      <div
+        ref={log}
+        className="mb-3 h-64 overflow-auto rounded-md border border-line p-3 font-mono text-xs"
+        aria-live="polite"
+      >
+        {entries.length === 0 && (
+          <p className="text-ink-2">
+            Type a command, for example SET greeting &quot;hello world&quot;, and press Enter.
+          </p>
+        )}
+        {entries.map((entry) => (
+          <div key={entry.id} className="mb-2">
+            <div className="text-ink-2">&gt; {entry.input}</div>
+            <Reply result={entry.result} />
+          </div>
+        ))}
+      </div>
+      <div className="overflow-hidden rounded-md border border-line">
+        <Editor
+          height="72px"
+          defaultLanguage="plaintext"
+          theme={theme}
+          beforeMount={defineThemes}
+          onMount={onMount}
+          loading={<div className="p-2 text-xs text-ink-2">Loading editor…</div>}
+          options={{
+            minimap: { enabled: false },
+            lineNumbers: "off",
+            glyphMargin: false,
+            folding: false,
+            lineDecorationsWidth: 8,
+            scrollBeyondLastLine: false,
+            renderLineHighlight: "none",
+            overviewRulerLanes: 0,
+            wordWrap: "on",
+            fontSize: 13,
+            automaticLayout: true,
+            ariaLabel: "Command input",
+          }}
+        />
+      </div>
+      <p className="mt-2 text-xs text-ink-2">Enter runs · Shift+Enter new line · ↑ ↓ history</p>
+    </Card>
+  );
+}
+
+function Reply(props: { result: Entry["result"] }) {
+  const { result } = props;
+  if (result === "running") return <div className="text-ink-2">…</div>;
+  if (!result.ok) {
+    const note =
+      result.sent === "maybe" ? " (it may have reached the server: check before retrying)" : "";
+    return (
+      <div>
+        <span aria-hidden className="text-critical">
+          ✕{" "}
+        </span>
+        {result.error}
+        <span className="text-ink-2">{note}</span>
+      </div>
+    );
+  }
+  if (result.reply.kind === "error") {
+    return (
+      <div>
+        <span aria-hidden className="text-critical">
+          ✕{" "}
+        </span>
+        {result.reply.display}
+      </div>
+    );
+  }
+  return <pre className="whitespace-pre-wrap break-all">{result.reply.display}</pre>;
+}
+```
+
+- **`loader.config({ paths: { vs: "/monaco/vs" } })`**: the editor comes from our own files
+  (File 9).
+- **`registerLanguage`** teaches Monaco a tiny language with a **Monarch** tokenizer (Monaco's
+  syntax-colouring rules, written as regular expressions):
+  - the first word of a line is a keyword if it's a known command;
+  - quoted strings are strings.
+
+  The completion provider suggests commands only for the first word: after `SET`, the next word
+  is your key, not a command.
+
+- **Key bindings with `precondition: "!suggestWidgetVisible"`.** When the completion list is
+  open, Enter must pick the suggestion and Up and Down must move through it. Without the
+  precondition, typing `GE`, seeing `GET` suggested and pressing Enter would run `GE`.
+- **Up and Down only walk the history from the first and last line.** Inside a multi-line input
+  they move the cursor as usual (`editor.trigger("keyboard", "cursorUp")`).
+- **Themes:** Monaco's own light and dark themes, with the background set to the card's surface
+  colour, so the editor doesn't sit on a grey box. The theme follows the system setting.
+- **Replies are rendered by React as text.** A value containing `<script>` is shown as those
+  characters, never interpreted as HTML: React escapes text by default. On top of that, the
+  server-side display already escapes unprintable bytes. The page never uses
+  `dangerouslySetInnerHTML`.
+- **A run stops at the first 502.** If the API or the database is unreachable, the following
+  lines would fail the same way.
+
+### Part 3: repository changes
+
+- **`eslint.config.js`**:
+  - TypeScript rules now apply to `**/*.{ts,tsx}`, so the components are linted, including
+    `no-floating-promises`. That is why the code says `void run(text)` and
+    `onClick={() => void compact()}`: the promise is deliberately not awaited, and the code says
+    so.
+  - Generated files are ignored: `out/`, `.next/`, `next-env.d.ts`, `public/monaco/`.
+- **`.prettierignore`**: the same generated files. A pattern with a slash in the middle is
+  relative to the ignore file, so the copied editor needs `**/public/monaco`; `public/monaco`
+  matched nothing, and Prettier complained about three of Monaco's files.
+- **CI** gains a `pnpm build` step after the tests. This compiles every package and runs
+  `next build`, so a page that type-checks but doesn't export fails the build.
+- **`scripts/build-journal-pdf.mjs`** inlines local images as data URIs, so the screenshots above
+  appear in the PDF. The page is loaded with `setContent`, which has no base URL for relative
+  paths.
+
+### The tests
+
+The whole project now has **265 tests** in 23 files, all passing. 39 of them are new:
+
+- **`dashboard-api/test/live.test.ts`** (10): pure, no network.
+- **`dashboard-api/test/app.test.ts`** (13): a real engine and a real server (port 0) in the
+  test's process, and the app driven through Fastify's `inject` (no port at all).
+- **`dashboard-web/test/format.test.ts`** and **`series.test.ts`** (16): the page's pure helpers.
+
+```ts
+import type { MetricsReport } from "@kvdb/server";
+import { describe, expect, it } from "vitest";
+import { LiveTracker, addBuckets, bucketPercentile, subtractBuckets } from "../src/live.js";
+
+type Buckets = Array<[number, number]>;
+
+/** A METRICS report with only the fields that matter here. */
+function report(options: {
+  uptime: number;
+  accepted?: number;
+  commands?: Record<string, { calls: number; errors?: number; buckets?: Buckets; max?: number }>;
+  bytes?: [number, number];
+  commits?: [number, number];
+}): MetricsReport {
+  const commands: MetricsReport["commands"] = {};
+  for (const [name, c] of Object.entries(options.commands ?? {})) {
+    commands[name] = {
+      calls: c.calls,
+      errors: c.errors ?? 0,
+      latency: {
+        count: c.calls,
+        mean: 0,
+        p50: 0,
+        p90: 0,
+        p99: 0,
+        p999: 0,
+        max: c.max ?? 0,
+        buckets: c.buckets ?? [],
+      },
+    };
+  }
+  return {
+    uptimeSeconds: options.uptime,
+    connections: { open: 1, accepted: options.accepted ?? 1 },
+    bytes: { received: options.bytes?.[0] ?? 0, sent: options.bytes?.[1] ?? 0 },
+    protocolErrors: 0,
+    commands,
+    engine: {
+      keys: 3,
+      totalBytes: 100,
+      liveBytes: 60,
+      segments: [],
+      commits: { batches: options.commits?.[0] ?? 0, writes: options.commits?.[1] ?? 0 },
+    },
+  };
+}
+
+describe("bucket arithmetic", () => {
+  it("subtracts an older snapshot, keeping only what happened in between", () => {
+    expect(
+      subtractBuckets(
+        [
+          [10, 5],
+          [20, 7],
+          [30, 1],
+        ],
+        [
+          [10, 5],
+          [20, 3],
+        ],
+      ),
+    ).toEqual([
+      [20, 4],
+      [30, 1],
+    ]);
+    expect(subtractBuckets([[10, 2]], undefined)).toEqual([[10, 2]]);
+  });
+
+  it("adds lists together in edge order", () => {
+    expect(
+      addBuckets([
+        [
+          [20, 1],
+          [5, 2],
+        ],
+        [[20, 3]],
+      ]),
+    ).toEqual([
+      [5, 2],
+      [20, 4],
+    ]);
+  });
+
+  it("reads percentiles as bucket upper edges, and the max for the open last bucket", () => {
+    const buckets: Buckets = [
+      [10, 98],
+      [100, 1],
+      [Number.MAX_VALUE, 1],
+    ];
+    expect(bucketPercentile(buckets, 50, 5e7)).toBe(10);
+    expect(bucketPercentile(buckets, 99, 5e7)).toBe(100);
+    expect(bucketPercentile(buckets, 100, 5e7)).toBe(5e7);
+    expect(bucketPercentile([], 50, 1)).toBeNull();
+  });
+});
+
+describe("LiveTracker", () => {
+  it("turns totals into per-second rates", () => {
+    const t = new LiveTracker();
+    t.add({
+      at: 0,
+      metrics: report({ uptime: 10, commands: { GET: { calls: 100 } }, bytes: [1000, 5000] }),
+    });
+    const p = t.add({
+      at: 2000,
+      metrics: report({
+        uptime: 12,
+        commands: { GET: { calls: 300, errors: 4 }, SET: { calls: 50 } },
+        bytes: [3000, 9000],
+      }),
+    });
+    expect(p.opsByCommand).toEqual({ GET: 100, SET: 25 });
+    expect(p.opsPerSecond).toBe(125);
+    expect(p.errorsPerSecond).toBe(2);
+    expect(p.bytesInPerSecond).toBe(1000);
+    expect(p.bytesOutPerSecond).toBe(2000);
+  });
+
+  it("leaves the dashboard's own METRICS calls out of everything", () => {
+    const t = new LiveTracker();
+    t.add({ at: 0, metrics: report({ uptime: 1, commands: { METRICS: { calls: 1 } } }) });
+    const p = t.add({
+      at: 1000,
+      metrics: report({ uptime: 2, commands: { METRICS: { calls: 2 } } }),
+    });
+    expect(p.opsPerSecond).toBe(0);
+    expect(p.opsByCommand).toEqual({});
+    expect(p.latency.count).toBe(0);
+  });
+
+  it("computes latency over the last window only, not since start", () => {
+    const t = new LiveTracker(10);
+    // An hour of fast requests...
+    t.add({
+      at: 0,
+      metrics: report({ uptime: 3600, commands: { GET: { calls: 1e6, buckets: [[50, 1e6]] } } }),
+    });
+    // ...then 10 seconds of slow ones.
+    const p = t.add({
+      at: 10_000,
+      metrics: report({
+        uptime: 3610,
+        commands: {
+          GET: {
+            calls: 1e6 + 1000,
+            buckets: [
+              [50, 1e6],
+              [5000, 1000],
+            ],
+          },
+        },
+      }),
+    });
+    expect(p.latency).toEqual({ count: 1000, p50: 5000, p99: 5000 });
+    expect(p.windowSeconds).toBe(10);
+    // Since start, p99 would still say 50 µs: the slow window would be invisible.
+  });
+
+  it("slides the window forward as readings arrive", () => {
+    const t = new LiveTracker(10);
+    for (let s = 0; s <= 30; s++) {
+      const p = t.add({
+        at: s * 1000,
+        metrics: report({
+          uptime: s,
+          commands: { GET: { calls: s * 10, buckets: [[50, s * 10]] } },
+        }),
+      });
+      if (s >= 10) {
+        expect(p.windowSeconds).toBe(10);
+        expect(p.latency.count).toBe(100); // 10 seconds × 10 per second
+      }
+    }
+  });
+
+  it("starts over when the server restarts, instead of showing negative rates", () => {
+    const t = new LiveTracker();
+    t.add({
+      at: 0,
+      metrics: report({ uptime: 500, accepted: 9, commands: { GET: { calls: 5000 } } }),
+    });
+    const p = t.add({
+      at: 1000,
+      metrics: report({ uptime: 0, accepted: 1, commands: { GET: { calls: 3 } } }),
+    });
+    expect(p.opsPerSecond).toBe(0); // no previous reading since the restart: no rate yet
+    const q = t.add({
+      at: 2000,
+      metrics: report({ uptime: 1, accepted: 1, commands: { GET: { calls: 13 } } }),
+    });
+    expect(q.opsPerSecond).toBe(10);
+  });
+
+  it("measures the window from the new server's zero after a restart", () => {
+    // Rates alone can't show a missed restart (a negative difference is clamped to 0), but the
+    // window's figures can: subtracted from the old server's totals, they come out wrong.
+    const before = {
+      uptime: 500,
+      accepted: 9,
+      commands: { GET: { calls: 5000, buckets: [[10, 5000]] as Buckets, max: 10 } },
+      commits: [1000, 4000] as [number, number],
+    };
+    const after = {
+      uptime: 0,
+      accepted: 1,
+      commands: { GET: { calls: 3, buckets: [[10, 3]] as Buckets, max: 10 } },
+      commits: [2, 6] as [number, number],
+    };
+    const t = new LiveTracker();
+    t.add({ at: 0, metrics: report(before) });
+    const p = t.add({ at: 1000, metrics: report(after) });
+    expect(p.latency.count).toBe(3); // the new server's 3 commands, not 3 − 5000
+    expect(p.writesPerCommit).toBe(3); // 6 writes in 2 commits since the restart
+
+    // A restart within the same second: uptime didn't go down, but the accepted count did.
+    const u = new LiveTracker();
+    u.add({ at: 0, metrics: report({ ...before, uptime: 0 }) });
+    expect(u.add({ at: 500, metrics: report(after) }).latency.count).toBe(3);
+  });
+
+  it("reports group commits and the average batch over the window", () => {
+    const t = new LiveTracker(10);
+    t.add({ at: 0, metrics: report({ uptime: 1, commits: [100, 100] }) });
+    const p = t.add({ at: 10_000, metrics: report({ uptime: 11, commits: [150, 500] }) });
+    expect(p.commitsPerSecond).toBe(5);
+    expect(p.writesPerCommit).toBe(8);
+  });
+});
+```
+
+- **"turns totals into per-second rates"** uses readings 2 s apart, so a rate that forgot to
+  divide by the elapsed time would be off by 2×.
+- **"measures the window from the new server's zero after a restart"** was added after a
+  mutation check (below) showed that the first restart test could not fail.
+
+```ts
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { KV } from "@kvdb/engine";
+import { KVServer } from "@kvdb/server";
+import type { FastifyInstance } from "fastify";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildApp } from "../src/app.js";
+import type { LivePoint } from "../src/live.js";
+
+const ORIGIN = "http://127.0.0.1:7380";
+/** The headers a browser on the dashboard's own page sends. */
+const OWN = { host: "127.0.0.1:7380", origin: ORIGIN };
+
+describe("dashboard API", () => {
+  let dir: string;
+  let db: KV;
+  let server: KVServer;
+  let app: FastifyInstance;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), "kvdb-dashboard-test-"));
+    db = await KV.open(dir, { sync: "none" });
+    server = await KVServer.start(db, { port: 0 });
+    app = await buildApp({
+      serverHost: "127.0.0.1",
+      serverPort: server.port,
+      allowedOrigins: [ORIGIN],
+      pollIntervalMs: 20,
+    });
+    await app.ready();
+  });
+
+  afterEach(async () => {
+    await app.close();
+    await server.close();
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const command = (line: string, headers: Record<string, string> = OWN) =>
+    app.inject({ method: "POST", url: "/api/command", headers, payload: { line } });
+
+  describe("console", () => {
+    it("runs commands with the CLI's quoting and display rules", async () => {
+      const set = await command('SET greeting "hello world"');
+      expect(set.statusCode).toBe(200);
+      expect(set.json()).toMatchObject({ ok: true, command: "SET", reply: { display: "OK" } });
+
+      const get = await command("GET greeting");
+      expect(get.json().reply).toEqual({
+        kind: "bulk",
+        display: '"hello world"',
+        base64: Buffer.from("hello world").toString("base64"),
+      });
+      expect((await command("GET nothing")).json().reply.display).toBe("(nil)");
+      expect((await command("EXISTS greeting")).json().reply.display).toBe("(integer) 1");
+    });
+
+    it("shows binary values escaped, with the exact bytes alongside", async () => {
+      await command('SET bin "\\x00\\xff\\x1b"');
+      const reply = (await command("GET bin")).json().reply;
+      expect(reply.display).toBe('"\\x00\\xff\\x1b"');
+      expect(Buffer.from(reply.base64, "base64")).toEqual(Buffer.from([0, 0xff, 0x1b]));
+    });
+
+    it("returns error replies as replies, and bad input as 400", async () => {
+      expect((await command('GET ""')).json().reply.display).toMatch(/^\(error\) INVALID_KEY/);
+      const bad = await command('SET k "open');
+      expect(bad.statusCode).toBe(400);
+      expect(bad.json()).toMatchObject({ ok: false, sent: "no", error: 'unclosed " quote' });
+      expect((await command("   ")).statusCode).toBe(400);
+      expect((await command("quit")).json().error).toMatch(/QUIT/);
+    });
+
+    it("pretty-prints METRICS and STATS", async () => {
+      expect((await command("STATS")).json().reply.display).toMatch(/^\{\n {2}"keys"/);
+    });
+
+    it("rejects a malformed body", async () => {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/command",
+        headers: OWN,
+        payload: { line: 5 },
+      });
+      expect(res.statusCode).toBe(400);
+    });
+  });
+
+  describe("defences (concept 4)", () => {
+    it("refuses a request from another origin before running it", async () => {
+      const res = await command("SET hacked 1", { host: OWN.host, origin: "https://evil.example" });
+      expect(res.statusCode).toBe(403);
+      expect(await db.get(Buffer.from("hacked"))).toBeUndefined();
+    });
+
+    it("refuses text/plain bodies, the kind a cross-site form can send without asking", async () => {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/command",
+        headers: { ...OWN, "content-type": "text/plain" },
+        payload: '{"line":"SET hacked 1"}',
+      });
+      expect(res.statusCode).toBe(415);
+      expect(await db.get(Buffer.from("hacked"))).toBeUndefined();
+    });
+
+    it("refuses an unknown Host (DNS rebinding), even with no Origin", async () => {
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/live",
+        headers: { host: "evil.example:7380" },
+      });
+      expect(res.statusCode).toBe(403);
+    });
+
+    it("lets non-browser clients (no Origin header) in", async () => {
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/health",
+        headers: { host: OWN.host },
+      });
+      expect(res.statusCode).toBe(200);
+    });
+
+    it("refuses a WebSocket from another origin", async () => {
+      await expect(
+        app.injectWS("/api/live/ws", {
+          headers: { host: OWN.host, origin: "https://evil.example" },
+        }),
+      ).rejects.toThrow();
+    });
+  });
+
+  describe("live data", () => {
+    it("reports the server as connected, with a growing history", async () => {
+      await vi.waitUntil(async () => {
+        const res = await app.inject({ method: "GET", url: "/api/live", headers: OWN });
+        return res.json().history.length >= 3;
+      });
+      const live = (await app.inject({ method: "GET", url: "/api/live", headers: OWN })).json();
+      expect(live.status).toEqual({ connected: true, address: `127.0.0.1:${server.port}` });
+      expect(live.history.at(-1)).toMatchObject({ keys: 0, connections: 1 }); // the poller itself
+    });
+
+    it("pushes points over the WebSocket, starting with the history", async () => {
+      const ws = await app.injectWS("/api/live/ws", { headers: OWN });
+      const messages: Array<{ type: string; point?: LivePoint }> = [];
+      ws.on("message", (data: Buffer) => messages.push(JSON.parse(data.toString())));
+      await command("SET a 1");
+      await vi.waitUntil(() => messages.some((m) => m.type === "point" && m.point!.keys === 1));
+      ws.terminate();
+    });
+
+    it("reports a server that is down, then recovers when it is back", async () => {
+      const port = server.port;
+      await server.close();
+      await vi.waitUntil(async () => {
+        const res = await app.inject({ method: "GET", url: "/api/health", headers: OWN });
+        return res.json().server.connected === false;
+      });
+      const down = (await command("PING")).json();
+      expect(down).toMatchObject({ ok: false, sent: "no" });
+
+      server = await KVServer.start(db, { port });
+      await vi.waitUntil(async () => {
+        const res = await app.inject({ method: "GET", url: "/api/health", headers: OWN });
+        return res.json().server.connected === true;
+      });
+      expect((await command("PING")).json().reply.display).toBe("PONG");
+    });
+  });
+});
+```
+
+- **The defence tests are written as attacks.** Each sends exactly what a hostile page would
+  make the browser send:
+  - a foreign `Origin`;
+  - a `text/plain` body;
+  - a rebinding `Host`;
+  - a cross-origin WebSocket handshake (`injectWS`).
+
+  Each checks the refusal, **and** that the key was not set. A 403 that still ran the command
+  would pass a status-only test.
+
+- **"reports a server that is down, then recovers when it is back"** closes the real server,
+  waits for the API to notice, checks that a console command reports "not sent", restarts the
+  server on the same port, and waits for recovery. `vi.waitUntil` polls instead of sleeping a
+  fixed time, so the test is as fast as the code allows.
+
+```ts
+import { describe, expect, it } from "vitest";
+import {
+  NO_VALUE,
+  formatBytes,
+  formatClock,
+  formatCount,
+  formatMicros,
+  formatPercent,
+  formatUptime,
+} from "../lib/format";
+
+describe("formatCount", () => {
+  it("keeps small numbers, trims decimals, and abbreviates large ones", () => {
+    expect(formatCount(0)).toBe("0");
+    expect(formatCount(0.4)).toBe("0.4");
+    expect(formatCount(12.345)).toBe("12.3");
+    expect(formatCount(950.6)).toBe("951");
+    expect(formatCount(1000)).toBe("1k");
+    expect(formatCount(18_412)).toBe("18.4k");
+    expect(formatCount(2_500_000)).toBe("2.5M");
+    expect(formatCount(3e9)).toBe("3G");
+  });
+  it("shows no value for NaN and infinity", () => {
+    expect(formatCount(Number.NaN)).toBe(NO_VALUE);
+    expect(formatCount(Infinity)).toBe(NO_VALUE);
+  });
+});
+
+describe("formatBytes", () => {
+  it("uses binary units", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(1023)).toBe("1023 B");
+    expect(formatBytes(1024)).toBe("1 KiB");
+    expect(formatBytes(1536)).toBe("1.5 KiB");
+    expect(formatBytes(4 * 1024 * 1024)).toBe("4 MiB");
+    expect(formatBytes(64.25 * 1024 ** 3)).toBe("64.3 GiB");
+  });
+});
+
+describe("formatMicros", () => {
+  it("picks µs, ms or s", () => {
+    expect(formatMicros(830.4)).toBe("830 µs");
+    expect(formatMicros(1250)).toBe("1.25 ms");
+    expect(formatMicros(13_400)).toBe("13.4 ms");
+    expect(formatMicros(2_100_000)).toBe("2.1 s");
+  });
+  it("shows no value when the window was empty", () => {
+    expect(formatMicros(null)).toBe(NO_VALUE);
+  });
+});
+
+describe("formatUptime", () => {
+  it("shows the two largest units", () => {
+    expect(formatUptime(42.9)).toBe("42s");
+    expect(formatUptime(303)).toBe("5m 3s");
+    expect(formatUptime(2 * 3600 + 5 * 60 + 9)).toBe("2h 5m");
+    expect(formatUptime(3 * 86_400 + 4 * 3600)).toBe("3d 4h");
+    expect(formatUptime(-1)).toBe(NO_VALUE);
+  });
+});
+
+describe("formatPercent and formatClock", () => {
+  it("rounds, and has no value for an empty whole", () => {
+    expect(formatPercent(1, 3)).toBe("33%");
+    expect(formatPercent(5, 0)).toBe(NO_VALUE);
+  });
+  it("pads the clock", () => {
+    expect(formatClock(new Date(2026, 0, 1, 4, 3, 7).getTime())).toBe("04:03:07");
+  });
+});
+```
+
+```ts
+import type { LivePoint } from "@kvdb/dashboard-api";
+import { describe, expect, it } from "vitest";
+import { applyMessage, HISTORY_SIZE, type LiveState } from "../lib/live";
+import { History, commandLines } from "../lib/commands";
+import { latencyRows, opsRows, trafficRows } from "../lib/series";
+
+function point(at: number, overrides: Partial<LivePoint> = {}): LivePoint {
+  return {
+    at,
+    uptimeSeconds: 10,
+    opsPerSecond: 0,
+    opsByCommand: {},
+    errorsPerSecond: 0,
+    bytesInPerSecond: 0,
+    bytesOutPerSecond: 0,
+    latency: { count: 0, p50: null, p99: null },
+    latencyByCommand: {},
+    windowSeconds: 10,
+    connections: 1,
+    keys: 0,
+    totalBytes: 0,
+    liveBytes: 0,
+    segments: [],
+    commitsPerSecond: 0,
+    writesPerCommit: null,
+    ...overrides,
+  };
+}
+
+describe("chart rows", () => {
+  it("keeps GET, SET and DEL and folds every other command into Other", () => {
+    const rows = opsRows([
+      point(1, { opsByCommand: { GET: 10, SET: 5, PING: 2, EXISTS: 1, UNKNOWN: 0.5 } }),
+    ]);
+    expect(rows).toEqual([{ at: 1, GET: 10, SET: 5, DEL: 0, Other: 3.5 }]);
+  });
+
+  it("keeps an empty latency window as null (a gap, not a zero)", () => {
+    const rows = latencyRows([point(1), point(2, { latency: { count: 5, p50: 100, p99: 900 } })]);
+    expect(rows).toEqual([
+      { at: 1, p50: null, p99: null },
+      { at: 2, p50: 100, p99: 900 },
+    ]);
+  });
+
+  it("maps traffic in and out", () => {
+    expect(trafficRows([point(1, { bytesInPerSecond: 7, bytesOutPerSecond: 9 })])).toEqual([
+      { at: 1, in: 7, out: 9 },
+    ]);
+  });
+});
+
+describe("applyMessage", () => {
+  const empty: LiveState = { link: "open", status: null, points: [] };
+  const status = { connected: true as const, address: "127.0.0.1:7379" };
+
+  it("hello replaces the points; point appends; status only changes the status", () => {
+    let state = applyMessage(empty, { type: "hello", status, history: [point(1), point(2)] });
+    expect(state.points.map((p) => p.at)).toEqual([1, 2]);
+    state = applyMessage(state, { type: "point", point: point(3), status });
+    expect(state.points.map((p) => p.at)).toEqual([1, 2, 3]);
+    const down = { connected: false as const, address: "127.0.0.1:7379", error: "ECONNREFUSED" };
+    state = applyMessage(state, { type: "status", status: down });
+    expect(state.status).toEqual(down);
+    expect(state.points).toHaveLength(3);
+    // A reconnect's hello brings the history back instead of adding to the old points.
+    state = applyMessage(state, { type: "hello", status, history: [point(9)] });
+    expect(state.points.map((p) => p.at)).toEqual([9]);
+  });
+
+  it("keeps at most HISTORY_SIZE points", () => {
+    let state = applyMessage(empty, {
+      type: "hello",
+      status,
+      history: Array.from({ length: HISTORY_SIZE }, (_, i) => point(i)),
+    });
+    state = applyMessage(state, { type: "point", point: point(HISTORY_SIZE), status });
+    expect(state.points).toHaveLength(HISTORY_SIZE);
+    expect(state.points[0]?.at).toBe(1);
+    expect(state.points.at(-1)?.at).toBe(HISTORY_SIZE);
+  });
+});
+
+describe("console helpers", () => {
+  it("splits typed text into command lines", () => {
+    expect(commandLines("SET a 1\r\n\n  GET a  \n")).toEqual(["SET a 1", "GET a"]);
+    expect(commandLines("   \n")).toEqual([]);
+  });
+
+  it("walks history back and forward, restoring the draft", () => {
+    const history = new History();
+    history.add("SET a 1");
+    history.add("GET a");
+    history.add("GET a"); // a repeat is kept once
+    expect(history.forward()).toBeUndefined(); // not browsing yet
+    expect(history.back("DE")).toBe("GET a");
+    expect(history.back("GET a")).toBe("SET a 1");
+    expect(history.back("SET a 1")).toBeUndefined(); // at the oldest
+    expect(history.forward()).toBe("GET a");
+    expect(history.forward()).toBe("DE"); // the draft comes back
+    expect(history.forward()).toBeUndefined();
+  });
+
+  it("drops the oldest entries past the limit", () => {
+    const history = new History(2);
+    history.add("a");
+    history.add("b");
+    history.add("c");
+    expect(history.back("")).toBe("c");
+    expect(history.back("")).toBe("b");
+    expect(history.back("")).toBeUndefined();
+  });
+});
+```
+
+**Mutation checks.** Each mutation was applied alone, then that app's tests were run:
+
+| Mutation                                          | Caught by                                                         |
+| ------------------------------------------------- | ----------------------------------------------------------------- |
+| Foreign `Origin` allowed                          | "refuses a request from another origin…", WebSocket test          |
+| Any `Host` allowed (DNS rebinding)                | "refuses an unknown Host…"                                        |
+| `text/plain` bodies accepted                      | "refuses text/plain bodies…"                                      |
+| Body types coerced                                | "rejects a malformed body"                                        |
+| QUIT not refused                                  | "returns error replies as replies, and bad input as 400"          |
+| METRICS counted as traffic                        | "leaves the dashboard's own METRICS calls out of everything"      |
+| Restart not detected (uptime)                     | "measures the window from the new server's zero…" (**new**)       |
+| Same-second restart not detected (accepted count) | the same test, second half (**new**)                              |
+| Last bucket reported as `Number.MAX_VALUE`        | "reads percentiles as bucket upper edges…"                        |
+| Window latency computed from all-time totals      | "computes latency over the last window only…"                     |
+| Rate not divided by elapsed time                  | "turns totals into per-second rates"                              |
+| Other commands not folded into "Other"            | "keeps GET, SET and DEL and folds every other command into Other" |
+| Page history grows without bound                  | "keeps at most HISTORY_SIZE points"                               |
+| Empty latency window drawn as zero                | "keeps an empty latency window as null"                           |
+| Draft lost after browsing history                 | "walks history back and forward, restoring the draft"             |
+| Decimal byte units (1000)                         | "uses binary units"                                               |
+| Microseconds shown as ms from 100 µs              | "picks µs, ms or s"                                               |
+
+All 17 caught. The first run caught 15 of 16: "restart not detected" survived. Rates clamp a
+negative difference to zero, so the first restart test passed even with detection removed. The
+real damage of a missed restart is in the **window** figures: commits subtracted from the old
+server's total go negative, and latency buckets subtracted from the old server's are lost. The
+new test checks those, and the same-second case was added as its own mutation.
+
+## Results
+
+- **`pnpm check`**: format, lint, typecheck and **265 / 265 tests** green.
+- **`pnpm build`**: every package, then the static export (`/` and `/_not-found`, both
+  prerendered).
+- **A smoke test against the real build**: a database server, the dashboard, a load generator
+  (3 clients doing SET, GET, sometimes DEL), and headless Chrome (Puppeteer) driving the page.
+  It checked:
+  - the page and Monaco's files are served (200);
+  - a JSON command runs; the same command with `Origin: https://evil.example` gets 403;
+  - tiles, charts and segments update every second, with METRICS excluded;
+  - console: `GET greeting` → `"hello world"`; `SET bin "a\x00b"` then `GET bin` →
+    `"a\x00b"`, escaped; QUIT → refused with its reason; ↑ brings back the last command;
+  - Compact on a single-segment database → "Nothing to compact: only the active segment
+    exists";
+  - dark mode, tooltips and the crosshair;
+  - no failed requests and no page errors (after adding the icon).
+- **Development mode**: `next dev` on 3000, with the API started with
+  `--allow-origin http://localhost:3000`. A forwarded command passes both the Origin and Host
+  checks, and the live feed connects.
+
+## What building it taught us
+
+**1. Framework defaults are written for convenience, not for an API that runs commands.**
+Fastify does two helpful things by default:
+
+- it accepts `text/plain` bodies;
+- it converts `5` into `"5"` to fit the schema.
+
+Both are fine for a typical API. Here the first is the exact door a cross-site form walks
+through, and the second runs input that should have been refused. Neither was visible in the
+code we wrote: they were found only because the tests were written as **attacks**, not as
+examples of correct use.
+
+**2. A test that can't fail proves nothing, and only a mutation shows it.** The restart test
+looked right and passed. Removing the code it was meant to test left it passing, because a
+second safety net (the clamp to zero) hid the bug in the numbers it checked. The fix was to check
+the numbers the bug actually breaks.
+
+**3. Look at the result, not only at the tests.** 265 green tests didn't notice:
+
+- a y-axis label cut in half;
+- a missing icon producing a 404 on every load.
+
+A screenshot did. For a user interface, "it renders" and "it reads well" are separate checks, and
+the second one needs eyes.
+
+**4. Same-origin is not a firewall.** "It only listens on localhost" sounds safe, but the
+browser on that machine is a bridge to every website the user visits. The four defences are cheap
+(about 15 lines) and all of them are needed: each one blocks an attack the others don't.
+
+**5. Two links, two failures.** Page → API and API → database fail independently, and a
+dashboard that says only "disconnected" sends you to fix the wrong one. Keeping them as separate
+states (`link` and `status`) cost a few lines and makes every error message actionable.
+
+## Questions and answers
+
+**Q8.1** _"Why does your dashboard need its own API server? Why can't the browser talk to the
+database server directly?"_
+
+_Answer:_ First, because it **can't**. A browser speaks HTTP and WebSocket only. It has no API to
+open a raw TCP socket to port 7379 and speak RESP, deliberately, since a web page that could
+open arbitrary sockets could attack every service on your network. Something has to translate.
+That is a "backend for frontend": a small server made for one front end. Once it exists, it is
+also the right place for four jobs:
+
+- **Translation.** RESP replies, including binary values, become JSON. The display rules (escaped
+  bytes, labelled types) are the CLI's own, reused, so the console and `kvdb-cli` agree.
+- **Fan-out.** The API reads `METRICS` once a second and pushes the result to every open page
+  over a WebSocket. Ten tabs cost the database one request per second, not ten, and the
+  dashboard's own reads are left out of the numbers it shows.
+- **Computation.** The server only keeps totals (Q8.3). Turning them into rates and 10-second
+  percentiles is done once, in tested code, with history kept for pages that join later.
+- **A boundary.** The database's address and protocol stay server-side. The API decides what a
+  page may do: QUIT is refused, bodies are validated, foreign origins are rejected (Q8.2). Login
+  would go here too.
+
+The cost is one more process. It's kept small by also serving the page itself: one process, one
+port, one origin, so no CORS configuration at all.
+
+**Q8.2** _"Your dashboard API only listens on 127.0.0.1. How could a website on the internet
+still make it run a command, and how did you prevent that?"_
+
+_Answer:_ Through the user's own browser. Loopback stops other machines, but the browser on this
+machine can reach 127.0.0.1, and it runs pages from any site the user visits. There are three
+ways in:
+
+1. **CSRF with a "simple" request.** A hidden form on `evil.example` POSTs `text/plain` to
+   `http://127.0.0.1:7380/api/command`. The same-origin policy stops the page **reading** the
+   reply, but the browser **sends** the request first, and the command would run.
+2. **Cross-site WebSocket hijacking.** WebSockets aren't covered by the same-origin policy at all.
+   Any page can open `ws://127.0.0.1:7380/api/live/ws` unless the server checks.
+3. **DNS rebinding.** The attacker's domain resolves first to their server (which serves the
+   page), then to `127.0.0.1`. Now the page's requests to `evil.example:7380` reach our API, and
+   the browser considers them same-origin.
+
+The defences, each closing a different door:
+
+- **JSON bodies only.** Fastify's `text/plain` parser is removed, so form-style posts get 415. A
+  cross-site page **can** send JSON with `fetch`, but only after a CORS preflight, and the API
+  never answers with CORS headers, so the browser never sends the real request.
+- **`Origin` check on every request and WebSocket handshake.** Browsers set it and pages can't
+  forge it. Anything but the dashboard's own origins gets 403 before any handler runs. Requests
+  with **no** `Origin` (curl, scripts) are allowed: a website can't make the browser drop it.
+- **`Host` check.** Against rebinding, `Host` still says `evil.example:7380`, so it gets 403.
+- **No type coercion**, so malformed input is refused rather than "repaired" into a command.
+
+Each defence has a test written as the attack, checking both the refusal and that the key was
+**not** set. Mutation checks confirm that removing any one makes a test fail. What remains is
+deliberate: anyone who can reach the port can run commands, so `main.ts` warns loudly if asked to
+listen beyond loopback, and real exposure would need authentication first.
+
+**Q8.3** _"The database server only keeps totals since it started. How does the dashboard show
+operations per second and the p99 of the last 10 seconds?"_
+
+_Answer:_ By subtracting snapshots. It is the same approach Prometheus takes: the source keeps
+counters, and whoever reads them computes rates.
+
+- **Rates.** The API reads `METRICS` every second and records when each reply **arrived**. The
+  ops/s is `(calls now − calls before) / seconds between the two readings`. It divides by the
+  measured gap, not an assumed second, so a late poll doesn't distort the rate. The dashboard's
+  own `METRICS` calls are excluded.
+- **Window percentiles.** Each snapshot includes the histogram's non-empty buckets: fixed edges,
+  10% apart, with counts since start. Subtracting the counts of the reading from 10 seconds ago,
+  bucket by bucket, gives a histogram of **only the last 10 seconds**. Its p99 is the upper edge
+  of the bucket holding the 99th-percentile rank: never below the truth, at most 10% above it.
+  For the open last bucket, the exact maximum is used. Every command's window is added together
+  for the overall figure.
+- **Why not the server's own p99?** It covers everything since start. After an hour at 1 ms, a
+  minute of 50 ms responses barely moves it. The window figure shows the problem within seconds.
+  Averaging per-second p99s wouldn't work either, because percentiles don't average. Buckets
+  **do** add and subtract, which is why the server sends them.
+- **Edge cases:**
+  - **A restart:** uptime or the accepted total goes down. The tracker starts over rather than
+    subtracting across it, which would give negative counts.
+  - **Just after start:** the window is shorter, and the page says how long ("last 4 s").
+  - **A window with no commands:** `null`, drawn as a gap, never as zero.
+  - **A lost connection:** history across the gap is discarded.
+
+The same subtraction gives commits per second and writes per commit over the window, which makes
+Stage 7's group commit visible live.

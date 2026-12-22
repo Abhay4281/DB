@@ -1,6 +1,6 @@
 // Renders docs/journal/JOURNAL.md to docs/journal/kvdb-journal.pdf using a local Chrome or Edge.
 // Usage: pnpm journal:pdf   (set CHROME_PATH to override the browser location)
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -39,6 +39,19 @@ function splitFrontMatter(text) {
   return { meta, body: text.slice(m[0].length) };
 }
 
+/**
+ * The page is loaded with setContent, which has no base URL, so a relative <img src> would not
+ * load. Local images (relative to docs/journal) are inlined as data URIs instead.
+ */
+function inlineImages(html) {
+  const dir = path.dirname(src);
+  return html.replace(/<img src="(?!https?:|data:)([^"]+)"/g, (_, file) => {
+    const bytes = readFileSync(path.join(dir, decodeURI(file)));
+    const type = file.endsWith(".png") ? "image/png" : "image/jpeg";
+    return `<img src="data:${type};base64,${bytes.toString("base64")}"`;
+  });
+}
+
 const escapeHtml = (s) =>
   s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
@@ -74,6 +87,7 @@ tr:nth-child(even) td { background: #fafbfc; }
 blockquote { margin: 8pt 0; padding: 4pt 12pt; border-left: 3px solid #0b5cad; color: #444; background: #f5f8fc; }
 strong { color: #111; }
 em { color: #3a4450; }
+img { max-width: 100%; border: 1px solid #d0d7de; border-radius: 6px; margin: 6pt 0; }
 .page-break { break-after: page; }
 .cover { height: 250mm; display: flex; flex-direction: column; justify-content: center; break-after: page; }
 .cover .title { font-size: 34pt; font-weight: 700; color: #0b2e59; margin: 0; }
@@ -88,7 +102,7 @@ const html = `<!DOCTYPE html><html><head><meta charset="utf-8">
   <p class="subtitle">${escapeHtml(meta.subtitle ?? "")}</p>
   <div class="meta">Last updated: ${updated}</div>
 </section>
-${marked.parse(body)}
+${inlineImages(marked.parse(body))}
 </body></html>`;
 
 const browser = await puppeteer.launch({ executablePath: findBrowser(), headless: true });

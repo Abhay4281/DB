@@ -26,3 +26,5 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+      # Every package compiles, and the dashboard exports as static files (Stage 8).
+      - run: pnpm build

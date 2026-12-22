@@ -1,0 +1,4 @@
+# Build output and the copied editor files (scripts/copy-monaco.mjs makes them).
+out/
+public/monaco/
+next-env.d.ts

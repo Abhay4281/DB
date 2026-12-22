@@ -1,0 +1,37 @@
+{
+  "name": "@kvdb/dashboard-api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "kvdb-dashboard": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "@kvdb/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@fastify/static": "^11.0.0",
+    "@fastify/websocket": "^11.3.8",
+    "@kvdb/cli": "workspace:*",
+    "@kvdb/client": "workspace:*",
+    "@kvdb/protocol": "workspace:*",
+    "fastify": "^5.12.10"
+  },
+  "devDependencies": {
+    "@kvdb/engine": "workspace:*",
+    "@kvdb/server": "workspace:*",
+    "@types/ws": "^8.18.2",
+    "ws": "^8.23.4"
+  }
+}

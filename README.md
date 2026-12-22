@@ -3,21 +3,21 @@
 A persistent key-value database written from scratch in TypeScript, as a way to learn how storage
 engines work inside. No existing database or storage libraries are used in the engine.
 
-> Status: **Stage 7 complete**: storage engine, TCP server, client library, CLI, live metrics
-> and benchmarks. The dashboard is next.
+> Status: **Stage 8 complete**: storage engine, TCP server, client library, CLI, live metrics,
+> benchmarks and a web dashboard. Docker and CI hardening are next.
 
 ## Components
 
-| Component         | Path                 | Status      |
-| ----------------- | -------------------- | ----------- |
-| Storage engine    | `packages/engine`    | Done        |
-| Wire protocol     | `packages/protocol`  | Done        |
-| TCP server        | `packages/server`    | Done        |
-| Client library    | `packages/client`    | Done        |
-| CLI               | `packages/cli`       | Done        |
-| Benchmarks        | `packages/bench`     | Done        |
-| Dashboard API     | `apps/dashboard-api` | Not started |
-| Dashboard web app | `apps/dashboard-web` | Not started |
+| Component         | Path                 | Status |
+| ----------------- | -------------------- | ------ |
+| Storage engine    | `packages/engine`    | Done   |
+| Wire protocol     | `packages/protocol`  | Done   |
+| TCP server        | `packages/server`    | Done   |
+| Client library    | `packages/client`    | Done   |
+| CLI               | `packages/cli`       | Done   |
+| Benchmarks        | `packages/bench`     | Done   |
+| Dashboard API     | `apps/dashboard-api` | Done   |
+| Dashboard web app | `apps/dashboard-web` | Done   |
 
 ## Roadmap
 
@@ -50,6 +50,7 @@ Every significant decision is recorded as an ADR in [`docs/adr`](docs/adr).
 | [0008](docs/adr/0008-tcp-server-and-protocol.md)         | TCP server: RESP subset, commands, packages, backpressure        |
 | [0009](docs/adr/0009-cli.md)                             | CLI: quoting, output formats, modes, reconnecting                |
 | [0010](docs/adr/0010-metrics-and-benchmarks.md)          | Benchmarks, group commit, chunked I/O, METRICS and histograms    |
+| [0011](docs/adr/0011-dashboard.md)                       | Dashboard: one process, live push, defended console              |
 
 ## Project journal
 
@@ -68,6 +69,15 @@ node packages/cli/dist/main.js                      # interactive; type help
 node packages/cli/dist/main.js SET greeting "hello" # one command
 printf 'SET a 1\nGET a\n' | node packages/cli/dist/main.js
 node packages/cli/dist/main.js METRICS             # live counters and latency
+node apps/dashboard-api/dist/main.js               # dashboard: open http://127.0.0.1:7380
+```
+
+The dashboard shows live traffic, latency, storage and segments, and has a command console. It
+listens on 127.0.0.1 only and has no login (ADR-0011). To work on the page with hot reload:
+
+```sh
+node apps/dashboard-api/dist/main.js --allow-origin http://localhost:3000
+cd apps/dashboard-web && NEXT_PUBLIC_API_ORIGIN=http://127.0.0.1:7380 pnpm dev   # port 3000
 ```
 
 ## Performance

@@ -1,0 +1,23 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // The browser, not Node: DOM types, JSX, and a bundler (Next) doing module resolution.
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "declaration": false,
+    "sourceMap": false,
+    "allowJs": false,
+    "resolveJsonModule": true,
+    "incremental": true,
+    // Types only: the page imports the wire format (LivePoint, ConsoleResult...) from the
+    // dashboard API's source, so the two can't drift apart. Nothing from it is bundled.
+    "customConditions": ["@kvdb/source"],
+    "types": ["node"],
+    "plugins": [{ "name": "next" }]
+  },
+  "include": ["next-env.d.ts", "app", "components", "lib", "test", ".next/types/**/*.ts"],
+  "exclude": ["node_modules", "out"]
+}
