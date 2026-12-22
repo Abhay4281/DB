@@ -17,7 +17,9 @@
     "recharts": "3.11.3"
   },
   "devDependencies": {
+    "@kvdb/cli": "workspace:*",
     "@kvdb/dashboard-api": "workspace:*",
+    "@kvdb/server": "workspace:*",
     "@tailwindcss/postcss": "4.3.5",
     "@types/react": "19.3.4",
     "@types/react-dom": "^19.3.0",

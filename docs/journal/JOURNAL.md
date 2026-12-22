@@ -27,6 +27,7 @@ each stage together with their answers.
 | 7     | Metrics and benchmarks     | **Done**    |
 | 8     | Dashboard                  | **Done**    |
 | 9     | Docker and CI hardening    | **Done**    |
+| Guide | In-app guide (dashboard)   | **Done**    |
 | E1–E6 | Extras (TTL → replication) | Not started |
 
 <div class="page-break"></div>
@@ -17389,3 +17390,1529 @@ stops between two instructions, with no clean-up.
   Desktop's VM dying.
 - And the data has to be somewhere that outlives the container: the named volume. The smoke
   test proves it with `down` and `up`, which create new containers.
+
+<div class="page-break"></div>
+
+# 13. Addendum — The in-app guide ("the kvdb book")
+
+**Status:** Done (22 Dec 2026). 286 / 286 tests, `pnpm check` and `pnpm build` green, checked in
+a browser in light, dark and phone sizes.
+
+## Goal
+
+Someone opening the dashboard for the first time, me in six months or anyone else, should be
+able to find out **from the page itself**:
+
+- what kvdb is, and what it is not (it speaks Redis-style commands, not SQL or MongoDB queries);
+- every command it understands, with examples they can try;
+- how to write a command (quotes, escapes, key names);
+- what the errors mean;
+- how it works inside, what survives a crash, how fast it is, its limits;
+- what it doesn't do yet, how to configure it, and where the project is going.
+
+All of it sits in a **side panel on the left**, opened by a **Guide** button at the top left of
+the header.
+
+## What the user sees
+
+- **Guide** button (book icon) at the top left. It becomes **Close guide** while the panel is
+  open.
+- **The panel** lists twelve chapters as chips at the top; a click scrolls the panel to that
+  chapter. The chapters are Overview, Quick start, Commands, Writing commands, Errors, How it
+  works, Durability, Performance, Limits, Not (yet) in kvdb, Configuration and Roadmap.
+- **Commands** has a filter box and one card per command: syntax, what it does, the reply,
+  examples, and notes. Commands that change data say so.
+- **Try** buttons, next to every example, put the line in the console editor. They don't run it:
+  the user reads the command and presses Enter. That matters for `DEL` and `COMPACT`. The
+  examples in Errors have "See it" buttons, which show the error happening.
+- **Esc** or the × closes the panel. Whether it was open is remembered for the next visit.
+- **Wide screens (1024 px and up):** the panel sits beside the dashboard, which moves right to
+  make room, so you can read and type at the same time.
+- **Narrow screens:** the panel covers the page, over a dimmed backdrop; a click on the backdrop
+  closes it. Pressing Try closes it too, so the console with the command in it is visible.
+
+## Design decisions
+
+**1. The content is data, not markup.** Commands, errors, limits, performance numbers, options
+and the roadmap live in `lib/guide.ts` as typed arrays. The component only draws them. That gives
+two things:
+
+- the text can be **tested**: every command the server has must be documented, and every example
+  must be a line the console can run (see Tests);
+- editing the guide means editing a list, not hunting through JSX.
+
+The explanations (How it works, Durability, Quick start) stay as prose in the component: they are
+writing, not records.
+
+**2. Try inserts, it doesn't run.** Running on click would be one click from deleting data
+(`DEL`), and it would hide the most useful part of the lesson: the line in the editor is exactly
+what you'd type.
+
+**3. The console hands the page an `insert` function.** Monaco loads asynchronously, so the page
+can't reach the editor directly. The console calls `onReady(insert)` from Monaco's `onMount`;
+the page keeps the function in a ref and gives the guide a `tryLine` callback. The guide doesn't
+know Monaco exists.
+
+**4. Remembered with localStorage, read after the first render.** The page is a static export:
+its HTML is built at build time, where there is no browser and no localStorage. If the first
+render read localStorage, the browser's first render could differ from that HTML, and React
+would report a hydration mismatch. So the first render always has the panel closed, and an
+effect opens it if it was open last time.
+
+**5. The test imports the real server and the real tokenizer.** The guide test compares
+against the server's own command table (`COMMAND_NAMES`, now exported from `@kvdb/server`) and
+splits every example with the CLI's `tokenize`. Both are dev dependencies of the web app, and the
+web Vitest config gained the `@kvdb/source` condition the other packages use. Nothing from
+them goes into the page bundle.
+
+## Code walkthrough
+
+### `apps/dashboard-web/lib/guide.ts` (new)
+
+Everything the guide says that is a **record**: one entry per command, error, limit, number,
+option or roadmap item. `CommandDoc.writes` marks commands that change data. `Fact` is a label
+and a value, the shape shared by most chapters.
+
+```ts
+/**
+ * The content of the dashboard's Guide ("the kvdb book"): what the database offers, every
+ * command, how it works, how it performs. Kept as data, apart from the component that draws it,
+ * so tests can check it against the server (test/guide.test.ts): every command the server knows
+ * is documented, and every example is a line the console can run.
+ */
+
+export interface CommandDoc {
+  name: string;
+  /** How to write it. Words in <angle brackets> are placeholders. */
+  syntax: string;
+  summary: string;
+  /** What comes back. */
+  reply: string;
+  /** Lines to try, exactly as typed in the console. */
+  examples: string[];
+  notes?: string[];
+  /** Changes or removes data: the guide marks it so nobody runs it by accident. */
+  writes?: boolean;
+}
+
+export const COMMAND_DOCS: CommandDoc[] = [
+  {
+    name: "SET",
+    syntax: "SET <key> <value>",
+    summary: "Stores a value under a key. If the key already has a value, it is replaced.",
+    reply: "OK, once the value is safely on disk (fsynced, with the default sync mode).",
+    examples: [
+      "SET greeting hello",
+      'SET user:1:name "Abhay Tiwari"',
+      'SET config \'{"theme":"dark","lang":"en"}\'',
+      'SET bytes "a\\x00\\xffb"',
+    ],
+    notes: [
+      "Values are bytes: text, JSON, images, anything up to 1 MiB.",
+      "Replacing a value doesn't free its old bytes on disk until COMPACT runs.",
+    ],
+    writes: true,
+  },
+  {
+    name: "GET",
+    syntax: "GET <key>",
+    summary: "Reads the value stored under a key.",
+    reply: 'The value, shown quoted ("hello"), or (nil) if the key doesn\'t exist.',
+    examples: ["GET greeting", "GET user:1:name", "GET does-not-exist"],
+    notes: [
+      'Bytes that aren\'t printable text are shown escaped, e.g. "a\\x00\\xffb": the console never prints raw control bytes.',
+      "Every read is checked against the record's CRC32 checksum: damaged data is reported, never returned.",
+    ],
+  },
+  {
+    name: "DEL",
+    syntax: "DEL <key> [<key> ...]",
+    summary: "Deletes one or more keys.",
+    reply: "(integer) how many of the keys existed and were deleted.",
+    examples: ["DEL greeting", "DEL user:1:name user:2:name"],
+    notes: [
+      "A delete is written to the log as a tombstone record, so it survives a restart.",
+      "Deleting a key that doesn't exist isn't an error: it just isn't counted.",
+    ],
+    writes: true,
+  },
+  {
+    name: "EXISTS",
+    syntax: "EXISTS <key> [<key> ...]",
+    summary: "Counts how many of the given keys exist.",
+    reply: "(integer) the number of keys found.",
+    examples: ["EXISTS greeting", "EXISTS user:1:name user:2:name user:3:name"],
+  },
+  {
+    name: "PING",
+    syntax: "PING [<message>]",
+    summary: "Checks that the server is alive and answering.",
+    reply: "PONG, or your message back.",
+    examples: ["PING", "PING hello"],
+    notes: [
+      "Docker's health check runs exactly this. Clients that stay quiet for long use it to keep their connection open (idle timeout: 5 minutes).",
+    ],
+  },
+  {
+    name: "STATS",
+    syntax: "STATS",
+    summary: "Describes the storage: keys, bytes on disk, how much is live, the segment files.",
+    reply:
+      "JSON: keys, totalBytes, liveBytes, segments [{ id, bytes, liveBytes, active }], commits { batches, writes }.",
+    examples: ["STATS"],
+    notes: [
+      "totalBytes − liveBytes is dead space: old values and deleted keys that COMPACT would reclaim.",
+    ],
+  },
+  {
+    name: "COMPACT",
+    syntax: "COMPACT",
+    summary:
+      "Rewrites the closed segment files keeping only live records, then deletes the old files.",
+    reply: "JSON: segmentsCompacted, bytesBefore, bytesAfter.",
+    examples: ["COMPACT"],
+    notes: [
+      "The active segment (the one being written) is never compacted, so a database with a single segment has nothing to compact.",
+      "Reads and writes keep working while it runs. It is crash-safe: the new file only replaces the old ones once it is complete and fsynced.",
+      "The Compact button in the Segments panel runs this same command.",
+    ],
+    writes: true,
+  },
+  {
+    name: "METRICS",
+    syntax: "METRICS",
+    summary:
+      "Live counters from the server: uptime, connections, bytes, per-command calls, errors and latency histograms, plus STATS.",
+    reply:
+      "JSON. Everything is a total since the server started; this dashboard turns it into rates.",
+    examples: ["METRICS"],
+    notes: ["This dashboard calls it once a second, and leaves its own calls out of every chart."],
+  },
+  {
+    name: "QUIT",
+    syntax: "QUIT",
+    summary: "Closes your connection (from kvdb-cli or your own client).",
+    reply: "OK, then the server closes the connection.",
+    examples: [],
+    notes: [
+      "The dashboard's console refuses it: it would only close the dashboard's own connection.",
+    ],
+  },
+];
+
+export interface ErrorDoc {
+  code: string;
+  meaning: string;
+  example?: string;
+}
+
+/** Error replies start with a code, as in Redis, so programs can tell them apart. */
+export const ERROR_DOCS: ErrorDoc[] = [
+  {
+    code: "ERR unknown command",
+    meaning: "The command name isn't one of the commands above.",
+    example: "HELLO",
+  },
+  {
+    code: "ERR wrong number of arguments",
+    meaning: "Too few or too many words for the command.",
+    example: "GET",
+  },
+  { code: "INVALID_KEY", meaning: "The key is empty or longer than 1 KiB.", example: 'GET ""' },
+  { code: "VALUE_TOO_LARGE", meaning: "The value is over 1 MiB." },
+  {
+    code: "STORAGE_FAILED",
+    meaning:
+      "A disk write or fsync failed. The database turns read-only to protect what is already stored; restart it once the disk is fixed.",
+  },
+  {
+    code: "CORRUPTED",
+    meaning:
+      "A stored record failed its checksum: the data on disk was damaged. Nothing wrong is ever returned as a value.",
+  },
+  { code: "DB_CLOSED", meaning: "The server is shutting down." },
+  {
+    code: "ERR max number of clients reached",
+    meaning:
+      "The server already has its maximum number of connections (1,000 by default). Close unused connections, or raise --max-connections.",
+  },
+  {
+    code: "ERR protocol error",
+    meaning:
+      "A client sent bytes that aren't valid RESP. The server replies once, then closes that connection.",
+  },
+];
+
+export interface Fact {
+  label: string;
+  value: string;
+}
+
+export const LIMITS: Fact[] = [
+  { label: "Key size", value: "1 byte to 1 KiB (any bytes, including binary)" },
+  { label: "Value size", value: "0 bytes to 1 MiB (any bytes)" },
+  { label: "Segment file size", value: "64 MiB, then a new segment starts" },
+  { label: "Connections", value: "1,000 at once (--max-connections)" },
+  {
+    label: "Idle connections",
+    value: "Closed after 5 minutes of silence (--idle-timeout; 0 = never)",
+  },
+  {
+    label: "Commands queued per connection",
+    value: "1,000; beyond that the server stops reading until it catches up",
+  },
+  {
+    label: "Keys",
+    value: "As many as fit in memory: every key, with its position on disk, is kept in RAM",
+  },
+];
+
+/** Numbers from `pnpm bench` on a laptop (Stage 7, docs/benchmarks/RESULTS.md). */
+export const PERFORMANCE: Fact[] = [
+  { label: "Durable writes, 1 caller", value: "~1,150 / s, p50 0.8 ms" },
+  { label: "Durable writes, 16 callers", value: "~18,400 / s, p50 0.8 ms (group commit)" },
+  { label: "Durable writes, 64 callers", value: "~68,500 / s, p50 0.9 ms" },
+  { label: "SET over TCP, 16 clients", value: "~10,900 / s, p50 1.3 ms" },
+  { label: "Open a log of 200,000 records", value: "~0.4 s" },
+  { label: "Compact 44 MiB", value: "~1.3 s" },
+];
+
+export interface OptionDoc {
+  flag: string;
+  env: string;
+  fallback: string;
+  meaning: string;
+}
+
+export const SERVER_OPTIONS: OptionDoc[] = [
+  { flag: "--dir", env: "KVDB_DIR", fallback: "./data", meaning: "Where the data files live" },
+  {
+    flag: "--host",
+    env: "KVDB_HOST",
+    fallback: "127.0.0.1",
+    meaning: "Address to listen on (only this machine by default)",
+  },
+  { flag: "--port", env: "KVDB_PORT", fallback: "7379", meaning: "TCP port" },
+  {
+    flag: "--sync",
+    env: "KVDB_SYNC",
+    fallback: "always",
+    meaning:
+      "always: fsync before OK. none: faster, recent writes can be lost if the machine crashes",
+  },
+  {
+    flag: "--max-connections",
+    env: "KVDB_MAX_CONNECTIONS",
+    fallback: "1000",
+    meaning: "Connections open at once",
+  },
+  {
+    flag: "--idle-timeout",
+    env: "KVDB_IDLE_TIMEOUT",
+    fallback: "300",
+    meaning: "Seconds before a silent connection is closed (0 = never)",
+  },
+];
+
+/** Not available (yet): what someone used to SQL or Redis may look for. */
+export const NOT_YET: Fact[] = [
+  {
+    label: "Queries (SQL, filters, ranges)",
+    value:
+      "Not available: you read a key by its exact name. A SQL-like language is planned (extra E5).",
+  },
+  {
+    label: "Listing keys (KEYS, SCAN)",
+    value:
+      "Not available: keep your own index key, or name keys so you know them (user:1, user:2...).",
+  },
+  { label: "Expiry (TTL)", value: "Planned next (extra E1)." },
+  { label: "Transactions", value: "Planned (extra E4). Each command is atomic on its own." },
+  {
+    label: "Data types (lists, hashes, numbers)",
+    value: "Values are plain bytes. Store JSON if you need structure.",
+  },
+  {
+    label: "Users and passwords",
+    value: "None: keep the server on 127.0.0.1, as it is by default.",
+  },
+  { label: "Replication", value: "Single server. Planned (extra E6)." },
+];
+
+export const ROADMAP: Fact[] = [
+  { label: "E1 TTL", value: "Keys that expire after a time" },
+  { label: "E2 Live internals view", value: "Watch records being appended and compacted" },
+  {
+    label: "E3 LSM tree + Bloom filters",
+    value: "A second engine design, for data bigger than memory",
+  },
+  { label: "E4 Transactions", value: "Several commands applied all-or-nothing" },
+  { label: "E5 SQL-like queries", value: "Ask questions about values, not just keys" },
+  { label: "E6 Replication", value: "Copies of the data on other servers" },
+];
+```
+
+### `apps/dashboard-web/components/Guide.tsx` (new)
+
+The panel. Points worth noticing:
+
+- **Two effects, not one.** Focus moves to the close button once, when the panel opens
+  (`[]` dependencies). Esc is a separate effect depending only on `onClose`, which the page
+  keeps stable with `useCallback`. The first draft had a single effect depending on `props`. A
+  new `props` object arrives on every render, and the page re-renders every second with live
+  data, so focus would have been pulled back to the × every second, out of the console. The
+  browser check confirms focus stays in the editor.
+- **`jump` scrolls the panel, not the page.** `scrollIntoView` scrolls every scrollable ancestor,
+  including the window. Using `scrollTo` on the panel's own scroll box, with the chapter's
+  `offsetTop`, moves only the panel. The box is `relative` so `offsetTop` is measured from it.
+- **The filter** matches the name, syntax, summary and examples, so "del" finds `DEL`, and also
+  `COMPACT`, whose summary says it "deletes the old files".
+- **`<Diagram>`** is an ordered list of four boxes with arrows: clients, TCP server, engine,
+  disk. No canvas or SVG, so it follows the theme and reads well in a screen reader.
+
+```tsx
+"use client";
+
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  COMMAND_DOCS,
+  type CommandDoc,
+  ERROR_DOCS,
+  type Fact,
+  LIMITS,
+  NOT_YET,
+  PERFORMANCE,
+  ROADMAP,
+  SERVER_OPTIONS,
+} from "../lib/guide";
+
+/** The chapters, in reading order: id for the link, title for the nav. */
+const CHAPTERS = [
+  ["overview", "Overview"],
+  ["start", "Quick start"],
+  ["commands", "Commands"],
+  ["writing", "Writing commands"],
+  ["errors", "Errors"],
+  ["inside", "How it works"],
+  ["durability", "Durability"],
+  ["performance", "Performance"],
+  ["limits", "Limits"],
+  ["not-yet", "Not (yet) in kvdb"],
+  ["config", "Configuration"],
+  ["roadmap", "Roadmap"],
+] as const;
+
+/**
+ * "The kvdb book": a side panel on the left with everything a user needs to know about this
+ * database: what it offers, every command with examples to try, how it works, how fast it is
+ * and what it doesn't do. The content is in lib/guide.ts.
+ */
+export function Guide(props: { onClose: () => void; onTry: (line: string) => void }) {
+  const [filter, setFilter] = useState("");
+  const body = useRef<HTMLDivElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
+
+  // Focus starts on the close button when the panel opens, so keyboard users land inside it.
+  // Only on open: the page re-renders every second with live data, and focus must stay put.
+  useEffect(() => {
+    close.current?.focus();
+  }, []);
+
+  // Esc closes the panel.
+  const { onClose } = props;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  // Scroll the panel only. scrollIntoView would also scroll the page behind it.
+  const jump = (id: string) => {
+    const chapter = body.current?.querySelector<HTMLElement>(`#guide-${id}`);
+    if (chapter) body.current?.scrollTo({ top: chapter.offsetTop - 16, behavior: "smooth" });
+  };
+
+  const words = filter.trim().toLowerCase();
+  const commands = COMMAND_DOCS.filter(
+    (c) =>
+      words === "" ||
+      [c.name, c.syntax, c.summary, ...c.examples].some((t) => t.toLowerCase().includes(words)),
+  );
+
+  return (
+    <aside
+      id="kvdb-guide"
+      aria-label="kvdb guide"
+      className="fixed inset-y-0 left-0 z-40 flex w-full max-w-md flex-col lg:w-[28rem] lg:max-w-none border-r border-line bg-surface shadow-xl lg:shadow-none"
+    >
+      <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-4">
+        <div>
+          <h2 className="text-base font-semibold">The kvdb book</h2>
+          <p className="text-xs text-ink-2">What it does, every command, how it works</p>
+        </div>
+        <button
+          ref={close}
+          type="button"
+          onClick={props.onClose}
+          aria-label="Close the guide"
+          className="rounded-md px-2 py-1 text-lg leading-none text-ink-2 hover:bg-grid hover:text-ink"
+        >
+          ×
+        </button>
+      </div>
+
+      <nav aria-label="Chapters" className="flex flex-wrap gap-1.5 border-b border-line px-5 py-3">
+        {CHAPTERS.map(([id, title]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => jump(id)}
+            className="rounded-full border border-line px-2.5 py-0.5 text-xs text-ink-2 hover:bg-grid hover:text-ink"
+          >
+            {title}
+          </button>
+        ))}
+      </nav>
+
+      <div ref={body} className="relative flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed">
+        <Chapter id="overview" title="What kvdb is">
+          <P>
+            kvdb is a <b>key-value database</b> written from scratch in TypeScript. You store a{" "}
+            <b>value</b> under a <b>key</b> and get it back by that exact key, like a dictionary
+            that lives on disk and survives restarts and crashes.
+          </P>
+          <P>
+            It doesn&apos;t use SQL or MongoDB&apos;s query language. You send short <b>commands</b>{" "}
+            in the style of Redis (<Code>SET</Code>, <Code>GET</Code>, <Code>DEL</Code>...) over
+            TCP, using the Redis wire protocol (RESP).
+          </P>
+          <Facts
+            facts={[
+              { label: "Model", value: "Keys and values, both raw bytes" },
+              {
+                label: "Storage",
+                value: "Append-only log on disk + index in memory (Bitcask design)",
+              },
+              { label: "Durability", value: "OK means fsynced to disk; crash recovery on start" },
+              { label: "Access", value: "TCP port 7379: kvdb-cli, this dashboard, or any client" },
+            ]}
+          />
+        </Chapter>
+
+        <Chapter id="start" title="Quick start">
+          <P>
+            The easiest way to start is the <b>Console</b> on this page: type a command and press
+            Enter. Every example in this guide has a <b>Try</b> button that puts it in the console
+            for you; it runs only when you press Enter.
+          </P>
+          <Steps
+            steps={[
+              ["SET greeting hello", "store a value"],
+              ["GET greeting", "read it back"],
+              ["EXISTS greeting", "check it's there (1)"],
+              ["DEL greeting", "delete it"],
+              ["GET greeting", "now (nil)"],
+            ]}
+            onTry={props.onTry}
+          />
+          <P>From a terminal, the same commands work with the CLI:</P>
+          <Pre>
+            {`# interactive: type commands, Tab completes
+node packages/cli/dist/main.js
+
+# one command, then exit
+node packages/cli/dist/main.js SET greeting hi
+
+# the exact bytes, e.g. into a file
+node packages/cli/dist/main.js --raw GET photo > p.jpg`}
+          </Pre>
+        </Chapter>
+
+        <Chapter id="commands" title="Commands">
+          <input
+            type="search"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            placeholder="Filter commands…"
+            aria-label="Filter commands"
+            className="mb-3 w-full rounded-md border border-line bg-surface px-3 py-1.5 text-sm placeholder:text-ink-2"
+          />
+          {commands.length === 0 && <P>No command matches “{filter}”.</P>}
+          {commands.map((doc) => (
+            <CommandCard key={doc.name} doc={doc} onTry={props.onTry} />
+          ))}
+        </Chapter>
+
+        <Chapter id="writing" title="Writing commands">
+          <P>
+            A command is words separated by spaces. The first word is the command; case doesn&apos;t
+            matter.
+          </P>
+          <Facts
+            facts={[
+              {
+                label: '"double quotes"',
+                value:
+                  'Group words: SET name "Abhay Tiwari". Escapes work inside: \\n \\r \\t \\" \\\\ and \\xHH for any byte.',
+              },
+              {
+                label: "'single quotes'",
+                value: "Group words, everything literal: handy for JSON, SET doc '{\"a\":1}'.",
+              },
+              {
+                label: "Key names",
+                value:
+                  "Any bytes. A common habit is parts joined by colons: user:42:email, order:2026:1001.",
+              },
+              {
+                label: "Several lines",
+                value: "Shift+Enter adds a line; Enter runs each line in order.",
+              },
+              { label: "History", value: "↑ and ↓ bring back earlier commands." },
+            ]}
+          />
+          <Examples
+            lines={[
+              'SET quote "She said \\"hi\\""',
+              'SET doc \'{"name":"kvdb","stars":5}\'',
+              'SET tab "a\\tb"',
+            ]}
+            onTry={props.onTry}
+          />
+        </Chapter>
+
+        <Chapter id="errors" title="Errors">
+          <P>Errors are shown with ✕. The first word is a code that programs can check.</P>
+          <dl className="space-y-2">
+            {ERROR_DOCS.map((e) => (
+              <div key={e.code}>
+                <dt className="font-mono text-xs font-semibold">{e.code}</dt>
+                <dd className="text-ink-2">
+                  {e.meaning}
+                  {e.example !== undefined && (
+                    <>
+                      {" "}
+                      <TryButton
+                        line={e.example}
+                        onTry={props.onTry}
+                        label={`See it: ${e.example}`}
+                      />
+                    </>
+                  )}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </Chapter>
+
+        <Chapter id="inside" title="How it works">
+          <Diagram />
+          <P>
+            <b>Writes append.</b> A SET never changes data in place: it adds a <b>record</b> to the
+            end of the current log file (a <b>segment</b>). Each record is an 11-byte header (a
+            CRC32 checksum, the type, the key and value lengths), then the key, then the value. A
+            DEL appends a <b>tombstone</b> record. Appending is the fastest thing a disk does, and a
+            crash can only damage the very end of the file.
+          </P>
+          <P>
+            <b>The index is in memory.</b> The <b>keydir</b> maps every key to where its newest
+            value is on disk: segment, position, size. A GET is one lookup in memory plus one read
+            from disk, however big the database is.
+          </P>
+          <P>
+            <b>Segments and compaction.</b> When a segment reaches 64 MiB a new one starts. Old
+            values and deleted keys stay in the old files as dead bytes until <Code>COMPACT</Code>{" "}
+            copies only the live records into a new file, swaps it in atomically, and deletes the
+            old ones. The Segments panel shows live and dead bytes per file.
+          </P>
+          <P>
+            <b>Group commit.</b> Writes arriving at the same time share one write and one fsync, so
+            64 writers are about 60× faster than one at a time, and nobody is told OK before their
+            data is on disk.
+          </P>
+          <P>
+            <b>The server.</b> Clients talk RESP over TCP. Each connection runs its commands in
+            order, can send many without waiting (pipelining), and is slowed down rather than
+            buffered without limit if it stops reading replies (backpressure).
+          </P>
+        </Chapter>
+
+        <Chapter id="durability" title="Durability: what survives what">
+          <Facts
+            facts={[
+              {
+                label: "OK received",
+                value:
+                  "The record was written and fsynced: it survives a crash or power cut (default --sync always).",
+              },
+              {
+                label: "Crash mid-write",
+                value:
+                  "On start, recovery reads every segment, checks each record's checksum, and cuts off a half-written last record (a torn tail).",
+              },
+              {
+                label: "Damage in the middle",
+                value: "Refused with CORRUPTED instead of silently losing or inventing data.",
+              },
+              {
+                label: "Clean stop (Ctrl+C, docker stop)",
+                value: "Finishes the commands already received, replies, flushes, then exits.",
+              },
+              {
+                label: "--sync none",
+                value:
+                  "Faster; survives a crash of kvdb itself, but writes from the last moments can be lost if the machine loses power.",
+              },
+            ]}
+          />
+        </Chapter>
+
+        <Chapter id="performance" title="Performance">
+          <P>
+            Measured with <Code>pnpm bench</Code> on a laptop with durable writes (fsync before OK).
+            The tiles and charts on this page show your own numbers live.
+          </P>
+          <Facts facts={PERFORMANCE} />
+          <P>
+            Rule of thumb: reads cost one disk read; durable writes cost one fsync per batch, so
+            throughput grows with the number of concurrent writers.
+          </P>
+        </Chapter>
+
+        <Chapter id="limits" title="Limits">
+          <Facts facts={LIMITS} />
+        </Chapter>
+
+        <Chapter id="not-yet" title="Not (yet) in kvdb">
+          <Facts facts={NOT_YET} />
+        </Chapter>
+
+        <Chapter id="config" title="Configuration">
+          <P>
+            Every server option is a flag or an environment variable; the flag wins.{" "}
+            <Code>--help</Code> lists them all.
+          </P>
+          <table className="w-full text-xs">
+            <thead className="text-ink-2">
+              <tr>
+                <th className="py-1 text-left font-normal">Flag / variable</th>
+                <th className="py-1 text-left font-normal">Default</th>
+              </tr>
+            </thead>
+            <tbody>
+              {SERVER_OPTIONS.map((o) => (
+                <tr key={o.flag} className="border-t border-line align-top">
+                  <td className="py-1.5 pr-2">
+                    <div className="font-mono">{o.flag}</div>
+                    <div className="font-mono text-ink-2">{o.env}</div>
+                    <div className="text-ink-2">{o.meaning}</div>
+                  </td>
+                  <td className="py-1.5 font-mono">{o.fallback}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <P>With Docker, one command starts the database and this dashboard:</P>
+          <Pre>docker compose up --build</Pre>
+        </Chapter>
+
+        <Chapter id="roadmap" title="Roadmap">
+          <Facts facts={ROADMAP} />
+        </Chapter>
+      </div>
+    </aside>
+  );
+}
+
+function Chapter(props: { id: string; title: string; children: ReactNode }) {
+  return (
+    <section id={`guide-${props.id}`} className="mb-8 scroll-mt-4">
+      <h3 className="mb-2 text-sm font-semibold">{props.title}</h3>
+      {props.children}
+    </section>
+  );
+}
+
+function P(props: { children: ReactNode }) {
+  return <p className="mb-3">{props.children}</p>;
+}
+
+function Code(props: { children: ReactNode }) {
+  return <code className="rounded bg-grid px-1 py-0.5 font-mono text-xs">{props.children}</code>;
+}
+
+function Pre(props: { children: ReactNode }) {
+  return (
+    <pre className="mb-3 overflow-x-auto rounded-md border border-line p-3 font-mono text-xs">
+      {props.children}
+    </pre>
+  );
+}
+
+function Facts(props: { facts: Fact[] }) {
+  return (
+    <dl className="mb-3 space-y-2">
+      {props.facts.map((f) => (
+        <div key={f.label}>
+          <dt className="text-xs font-semibold">{f.label}</dt>
+          <dd className="text-ink-2">{f.value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function TryButton(props: { line: string; onTry: (line: string) => void; label?: string }) {
+  return (
+    <button
+      type="button"
+      onClick={() => props.onTry(props.line)}
+      title="Put this in the console (press Enter there to run it)"
+      className="rounded border border-line px-1.5 py-0.5 text-xs text-ink hover:bg-grid"
+    >
+      {props.label ?? "Try"}
+    </button>
+  );
+}
+
+function Examples(props: { lines: string[]; onTry: (line: string) => void }) {
+  return (
+    <ul className="mb-3 space-y-1.5">
+      {props.lines.map((line) => (
+        <li key={line} className="flex items-center justify-between gap-2">
+          <code className="truncate font-mono text-xs">{line}</code>
+          <TryButton line={line} onTry={props.onTry} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Steps(props: { steps: [string, string][]; onTry: (line: string) => void }) {
+  return (
+    <ol className="mb-3 space-y-1.5">
+      {props.steps.map(([line, what], i) => (
+        <li key={i} className="flex items-center justify-between gap-2">
+          <span className="min-w-0 truncate">
+            <span className="text-ink-2">{i + 1}.</span>{" "}
+            <code className="font-mono text-xs">{line}</code>{" "}
+            <span className="text-xs text-ink-2">{what}</span>
+          </span>
+          <TryButton line={line} onTry={props.onTry} />
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function CommandCard(props: { doc: CommandDoc; onTry: (line: string) => void }) {
+  const { doc } = props;
+  return (
+    <article className="mb-4 rounded-md border border-line p-3">
+      <div className="mb-1 flex items-baseline justify-between gap-2">
+        <h4 className="font-mono text-sm font-semibold">{doc.name}</h4>
+        {doc.writes === true && <span className="text-xs text-ink-2">changes data</span>}
+      </div>
+      <div className="mb-2 font-mono text-xs text-ink-2">{doc.syntax}</div>
+      <p className="mb-2">{doc.summary}</p>
+      <p className="mb-2 text-xs">
+        <span className="font-semibold">Reply: </span>
+        <span className="text-ink-2">{doc.reply}</span>
+      </p>
+      {doc.examples.length > 0 && <Examples lines={doc.examples} onTry={props.onTry} />}
+      {doc.notes !== undefined && (
+        <ul className="list-disc space-y-1 pl-4 text-xs text-ink-2">
+          {doc.notes.map((note) => (
+            <li key={note}>{note}</li>
+          ))}
+        </ul>
+      )}
+    </article>
+  );
+}
+
+/** The layers a command goes through, top to bottom. */
+function Diagram() {
+  const layers: [string, string][] = [
+    ["Clients", "kvdb-cli · this dashboard · your program"],
+    ["TCP server :7379", "RESP protocol, one queue per connection"],
+    ["Engine", "keydir in memory: key → segment, position, size"],
+    ["Disk", "segment files: append-only records, CRC32 each"],
+  ];
+  return (
+    <ol aria-label="Architecture" className="mb-4 flex flex-col items-stretch">
+      {layers.map(([title, detail], i) => (
+        <li key={title} className="flex flex-col items-center">
+          {i > 0 && (
+            <span aria-hidden className="text-ink-2">
+              ↓
+            </span>
+          )}
+          <div className="w-full rounded-md border border-line px-3 py-2 text-center">
+            <div className="text-xs font-semibold">{title}</div>
+            <div className="text-xs text-ink-2">{detail}</div>
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+```
+
+### `apps/dashboard-web/app/page.tsx` (changed)
+
+The page owns the panel's state and joins the guide to the console:
+
+- `guideOpen` starts `false` and an effect restores the saved value (design decision 4);
+- `insert` is a ref holding the console's insert function; `tryLine` calls it, closes the
+  panel on narrow screens, and scrolls the console into view;
+- on wide screens the content gets `lg:pl-[28rem]`, the panel's width, so nothing is hidden
+  under it.
+
+```tsx
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Console } from "../components/Console";
+import { Charts } from "../components/Charts";
+import { Guide } from "../components/Guide";
+import { Header } from "../components/Header";
+import { Segments } from "../components/Segments";
+import { Tiles } from "../components/Tiles";
+import { useLive } from "../lib/live";
+
+const GUIDE_KEY = "kvdb.guideOpen";
+
+export default function Page() {
+  const live = useLive();
+  const latest = live.points.at(-1);
+
+  // The guide panel: open or closed, remembered across visits. Read after the first render,
+  // because the static HTML is built without a browser and must match it.
+  const [guideOpen, setGuideOpen] = useState(false);
+  useEffect(() => {
+    setGuideOpen(localStorage.getItem(GUIDE_KEY) === "1");
+  }, []);
+  const showGuide = useCallback((open: boolean) => {
+    setGuideOpen(open);
+    localStorage.setItem(GUIDE_KEY, open ? "1" : "0");
+  }, []);
+  const closeGuide = useCallback(() => showGuide(false), [showGuide]);
+
+  // The console gives us its "put this text in the editor" function once Monaco has loaded.
+  const insert = useRef<((text: string) => void) | null>(null);
+  const onConsoleReady = useCallback((fn: (text: string) => void) => {
+    insert.current = fn;
+  }, []);
+  const tryLine = useCallback(
+    (line: string) => {
+      insert.current?.(line);
+      // On a small screen the guide covers the console: close it so the user sees the command.
+      if (!window.matchMedia("(min-width: 1024px)").matches) showGuide(false);
+      document.getElementById("console")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    },
+    [showGuide],
+  );
+
+  return (
+    <>
+      {guideOpen && (
+        <>
+          {/* Small screens: the guide covers the page, and a click outside it closes it. */}
+          <div
+            aria-hidden
+            onClick={closeGuide}
+            className="fixed inset-0 z-30 bg-black/40 lg:hidden"
+          />
+          <Guide onClose={closeGuide} onTry={tryLine} />
+        </>
+      )}
+      {/* Large screens: the guide sits beside the page, which moves right to make room. */}
+      <div className={guideOpen ? "lg:pl-[28rem]" : undefined}>
+        <main className="mx-auto flex max-w-7xl flex-col gap-6 p-6">
+          <Header
+            link={live.link}
+            status={live.status}
+            latest={latest}
+            guideOpen={guideOpen}
+            onGuide={() => showGuide(!guideOpen)}
+          />
+          <Tiles latest={latest} />
+          <Charts points={live.points} />
+          <div className="grid gap-6 lg:grid-cols-2">
+            <Segments latest={latest} />
+            <div id="console">
+              <Console onReady={onConsoleReady} />
+            </div>
+          </div>
+        </main>
+      </div>
+    </>
+  );
+}
+```
+
+### `apps/dashboard-web/components/Header.tsx` (changed)
+
+The Guide button, on the left before the title. `aria-expanded` and `aria-controls` tell
+assistive technology that it opens and closes the panel with id `kvdb-guide`.
+
+```tsx
+import type { LivePoint, ServerStatus } from "@kvdb/dashboard-api";
+import { formatUptime } from "../lib/format";
+import type { Link } from "../lib/live";
+import { StatusBadge } from "./StatusBadge";
+
+/**
+ * Two links can fail, and the header says which: page → dashboard API (the WebSocket), and
+ * dashboard API → database server (`status`, from the poller). On the left, the button that
+ * opens the guide.
+ */
+export function Header(props: {
+  link: Link;
+  status: ServerStatus | null;
+  latest: LivePoint | undefined;
+  guideOpen: boolean;
+  onGuide: () => void;
+}) {
+  const { link, status, latest } = props;
+  let badge;
+  if (link !== "open" || status === null) {
+    badge =
+      link === "closed" ? (
+        <StatusBadge state="critical" label="Dashboard API unreachable, retrying" />
+      ) : (
+        <StatusBadge state="pending" label="Connecting to the dashboard API" />
+      );
+  } else if (status.connected) {
+    badge = <StatusBadge state="good" label={`Connected to ${status.address}`} />;
+  } else {
+    badge = <StatusBadge state="critical" label={`${status.address} down: ${status.error}`} />;
+  }
+
+  return (
+    <header className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={props.onGuide}
+          aria-expanded={props.guideOpen}
+          aria-controls="kvdb-guide"
+          className="flex items-center gap-1.5 rounded-md border border-line px-2.5 py-1 text-sm hover:bg-grid"
+        >
+          <BookIcon />
+          {props.guideOpen ? "Close guide" : "Guide"}
+        </button>
+        <h1 className="text-xl font-semibold">kvdb</h1>
+      </div>
+      <div className="flex flex-wrap items-baseline gap-4">
+        {badge}
+        {status?.connected === true && latest !== undefined && (
+          <span className="text-sm text-ink-2">up {formatUptime(latest.uptimeSeconds)}</span>
+        )}
+      </div>
+    </header>
+  );
+}
+
+function BookIcon() {
+  return (
+    <svg
+      aria-hidden
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2z" />
+      <path d="M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z" />
+    </svg>
+  );
+}
+```
+
+### `apps/dashboard-web/components/Console.tsx` (changed)
+
+One new prop, `onReady`. In `onMount`, after `setText` is defined, the console passes the page
+a function that sets the editor text (cursor at the end) and focuses the editor. Everything else
+is unchanged from Stage 8.
+
+```tsx
+"use client";
+
+import Editor, { type Monaco, type OnMount, loader } from "@monaco-editor/react";
+import type { ConsoleResult } from "@kvdb/dashboard-api";
+import type * as MonacoApi from "monaco-editor";
+import { useEffect, useRef, useState } from "react";
+import { runCommand } from "../lib/api";
+import { COMMANDS, History, commandLines } from "../lib/commands";
+import { Card } from "./Card";
+
+// Load the editor from this site (public/monaco, copied by scripts/copy-monaco.mjs), never from
+// a CDN: no third-party script on a page that can run database commands (ADR-0011).
+loader.config({ paths: { vs: "/monaco/vs" } });
+
+interface Entry {
+  id: number;
+  input: string;
+  result: ConsoleResult | "running";
+}
+
+/** A minimal language for the editor: the command word highlighted, quoted strings coloured. */
+function registerLanguage(monaco: Monaco): void {
+  if (monaco.languages.getLanguages().some((l: { id: string }) => l.id === "kvdb")) return;
+  monaco.languages.register({ id: "kvdb" });
+  monaco.languages.setMonarchTokensProvider("kvdb", {
+    ignoreCase: true,
+    keywords: [...COMMANDS],
+    tokenizer: {
+      root: [
+        [/^\s*[a-z]+/, { cases: { "@keywords": "keyword", "@default": "identifier" } }],
+        [/"([^"\\]|\\.)*"/, "string"],
+        [/'[^']*'/, "string"],
+      ],
+    },
+  });
+  monaco.languages.registerCompletionItemProvider("kvdb", {
+    provideCompletionItems: (model: MonacoApi.editor.ITextModel, position: MonacoApi.Position) => {
+      const word = model.getWordUntilPosition(position);
+      const before = model.getLineContent(position.lineNumber).slice(0, word.startColumn - 1);
+      if (before.trim() !== "") return { suggestions: [] }; // commands only as the first word
+      const range = {
+        startLineNumber: position.lineNumber,
+        endLineNumber: position.lineNumber,
+        startColumn: word.startColumn,
+        endColumn: word.endColumn,
+      };
+      return {
+        suggestions: COMMANDS.map((name) => ({
+          label: name,
+          kind: monaco.languages.CompletionItemKind.Keyword,
+          insertText: name,
+          range,
+        })),
+      };
+    },
+  });
+}
+
+/**
+ * Editor themes: Monaco's own, with the background set to the card's surface colour
+ * (globals.css), so the editor sits in the page instead of on a grey box.
+ */
+function defineThemes(monaco: Monaco): void {
+  monaco.editor.defineTheme("kvdb-light", {
+    base: "vs",
+    inherit: true,
+    rules: [],
+    colors: { "editor.background": "#ffffff" },
+  });
+  monaco.editor.defineTheme("kvdb-dark", {
+    base: "vs-dark",
+    inherit: true,
+    rules: [],
+    colors: { "editor.background": "#191919" },
+  });
+}
+
+/** Follows the system's light or dark setting, as the rest of the page does. */
+function useEditorTheme(): string {
+  const [dark, setDark] = useState(false);
+  useEffect(() => {
+    const query = window.matchMedia("(prefers-color-scheme: dark)");
+    setDark(query.matches);
+    const onChange = (event: MediaQueryListEvent) => setDark(event.matches);
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+  return dark ? "kvdb-dark" : "kvdb-light";
+}
+
+/**
+ * The command console. Enter runs (Shift+Enter adds a line; each line is one command, run in
+ * order), Up and Down walk the history. Replies are shown as kvdb-cli shows them: labelled, with
+ * unprintable bytes escaped. React puts them in the page as text, never as HTML.
+ */
+export function Console(props: { onReady?: (insert: (text: string) => void) => void }) {
+  const theme = useEditorTheme();
+  const [entries, setEntries] = useState<Entry[]>([]);
+  const history = useRef(new History());
+  const nextId = useRef(0);
+  const log = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    log.current?.scrollTo({ top: log.current.scrollHeight });
+  }, [entries]);
+
+  async function run(text: string): Promise<void> {
+    for (const line of commandLines(text)) {
+      history.current.add(line);
+      const id = nextId.current++;
+      setEntries((all) => [...all, { id, input: line, result: "running" }]);
+      const result = await runCommand(line);
+      setEntries((all) => all.map((e) => (e.id === id ? { ...e, result } : e)));
+      // The API or the server is unreachable: the next lines would fail the same way.
+      if (!result.ok && result.status === 502) break;
+    }
+  }
+
+  const onMount: OnMount = (editor, monaco) => {
+    registerLanguage(monaco);
+    const model = editor.getModel();
+    if (model) monaco.editor.setModelLanguage(model, "kvdb");
+    editor.focus();
+
+    const setText = (text: string) => {
+      editor.setValue(text);
+      const last = editor.getModel()?.getLineCount() ?? 1;
+      editor.setPosition({
+        lineNumber: last,
+        column: editor.getModel()?.getLineMaxColumn(last) ?? 1,
+      });
+    };
+    // Hand the page a way to put text in the editor (the guide's "Try" buttons). It doesn't
+    // run: the user reads the command, then presses Enter.
+    props.onReady?.((text) => {
+      setText(text);
+      editor.focus();
+    });
+
+    // Every key binding waits while the completion list is open: there Enter and the arrows
+    // belong to the list.
+    const precondition = "!suggestWidgetVisible";
+    editor.addAction({
+      id: "kvdb.run",
+      label: "Run",
+      keybindings: [monaco.KeyCode.Enter],
+      precondition,
+      run: () => {
+        const text = editor.getValue();
+        if (commandLines(text).length === 0) return;
+        editor.setValue("");
+        void run(text);
+      },
+    });
+    editor.addAction({
+      id: "kvdb.historyBack",
+      label: "Previous command",
+      keybindings: [monaco.KeyCode.UpArrow],
+      precondition,
+      run: () => {
+        if ((editor.getPosition()?.lineNumber ?? 1) > 1) {
+          editor.trigger("keyboard", "cursorUp", null);
+          return;
+        }
+        const previous = history.current.back(editor.getValue());
+        if (previous !== undefined) setText(previous);
+      },
+    });
+    editor.addAction({
+      id: "kvdb.historyForward",
+      label: "Next command",
+      keybindings: [monaco.KeyCode.DownArrow],
+      precondition,
+      run: () => {
+        const line = editor.getPosition()?.lineNumber ?? 1;
+        if (line < (editor.getModel()?.getLineCount() ?? 1)) {
+          editor.trigger("keyboard", "cursorDown", null);
+          return;
+        }
+        const next = history.current.forward();
+        if (next !== undefined) setText(next);
+      },
+    });
+  };
+
+  return (
+    <Card
+      title="Console"
+      aside={
+        <button type="button" onClick={() => setEntries([])} className="hover:text-ink">
+          Clear
+        </button>
+      }
+    >
+      <div
+        ref={log}
+        className="mb-3 h-64 overflow-auto rounded-md border border-line p-3 font-mono text-xs"
+        aria-live="polite"
+      >
+        {entries.length === 0 && (
+          <p className="text-ink-2">
+            Type a command, for example SET greeting &quot;hello world&quot;, and press Enter.
+          </p>
+        )}
+        {entries.map((entry) => (
+          <div key={entry.id} className="mb-2">
+            <div className="text-ink-2">&gt; {entry.input}</div>
+            <Reply result={entry.result} />
+          </div>
+        ))}
+      </div>
+      <div className="overflow-hidden rounded-md border border-line">
+        <Editor
+          height="72px"
+          defaultLanguage="plaintext"
+          theme={theme}
+          beforeMount={defineThemes}
+          onMount={onMount}
+          loading={<div className="p-2 text-xs text-ink-2">Loading editor…</div>}
+          options={{
+            minimap: { enabled: false },
+            lineNumbers: "off",
+            glyphMargin: false,
+            folding: false,
+            lineDecorationsWidth: 8,
+            scrollBeyondLastLine: false,
+            renderLineHighlight: "none",
+            overviewRulerLanes: 0,
+            wordWrap: "on",
+            fontSize: 13,
+            automaticLayout: true,
+            ariaLabel: "Command input",
+          }}
+        />
+      </div>
+      <p className="mt-2 text-xs text-ink-2">Enter runs · Shift+Enter new line · ↑ ↓ history</p>
+    </Card>
+  );
+}
+
+function Reply(props: { result: Entry["result"] }) {
+  const { result } = props;
+  if (result === "running") return <div className="text-ink-2">…</div>;
+  if (!result.ok) {
+    const note =
+      result.sent === "maybe" ? " (it may have reached the server: check before retrying)" : "";
+    return (
+      <div>
+        <span aria-hidden className="text-critical">
+          ✕{" "}
+        </span>
+        {result.error}
+        <span className="text-ink-2">{note}</span>
+      </div>
+    );
+  }
+  if (result.reply.kind === "error") {
+    return (
+      <div>
+        <span aria-hidden className="text-critical">
+          ✕{" "}
+        </span>
+        {result.reply.display}
+      </div>
+    );
+  }
+  return <pre className="whitespace-pre-wrap break-all">{result.reply.display}</pre>;
+}
+```
+
+### `apps/dashboard-web/test/guide.test.ts` (new)
+
+The guide is a promise to its reader, and these tests keep it:
+
+- the documented commands equal the server's `COMMAND_NAMES`, no more, no fewer, so a new
+  command without docs fails the build;
+- every command the console suggests is documented;
+- no command is documented twice;
+- every example splits into arguments with the CLI's real tokenizer and starts with its own
+  command (a typo like `GTE` fails);
+- every command but `QUIT` has an example;
+- error examples tokenize.
+
+```ts
+import { TokenizeError, tokenize } from "@kvdb/cli";
+import { COMMAND_NAMES } from "@kvdb/server";
+import { describe, expect, it } from "vitest";
+import { COMMANDS } from "../lib/commands";
+import { COMMAND_DOCS, ERROR_DOCS } from "../lib/guide";
+
+// The guide is a promise to the reader: "this is what kvdb understands". These tests keep that
+// promise when commands are added or examples edited.
+
+const documented = COMMAND_DOCS.map((d) => d.name);
+
+/** The command name an example line starts with, as the server will see it. */
+function commandOf(line: string): string {
+  const args = tokenize(line);
+  expect(args.length, `"${line}" has no command`).toBeGreaterThan(0);
+  return Buffer.from(args[0]!).toString("latin1").toUpperCase();
+}
+
+describe("the guide", () => {
+  it("documents every command the server understands, and no other", () => {
+    expect([...documented].sort()).toEqual([...COMMAND_NAMES].sort());
+  });
+
+  it("documents every command the console suggests", () => {
+    for (const name of COMMANDS) expect(documented).toContain(name);
+  });
+
+  it("documents each command once", () => {
+    expect(new Set(documented).size).toBe(documented.length);
+  });
+
+  it("has examples that split into arguments and start with their own command", () => {
+    for (const doc of COMMAND_DOCS) {
+      for (const line of doc.examples) {
+        expect(() => tokenize(line), line).not.toThrow(TokenizeError);
+        expect(commandOf(line), line).toBe(doc.name);
+      }
+    }
+  });
+
+  it("gives every command except QUIT an example to try", () => {
+    for (const doc of COMMAND_DOCS) {
+      if (doc.name !== "QUIT") expect(doc.examples.length, doc.name).toBeGreaterThan(0);
+    }
+  });
+
+  it("has error examples that are real commands", () => {
+    for (const e of ERROR_DOCS) {
+      if (e.example === undefined) continue;
+      expect(() => tokenize(e.example!), e.example).not.toThrow();
+    }
+  });
+});
+```
+
+### `apps/dashboard-web/vitest.config.ts` (changed)
+
+```ts
+import { defineProject } from "vitest/config";
+
+export default defineProject({
+  // Only the pure parts of lib/ are tested here (formatting, chart series, the guide's content).
+  // The components are checked by hand in a browser against a running server (see the journal).
+  // The guide test imports the server and the CLI: resolve them to their TypeScript source, as
+  // the other packages' tests do. Setting conditions replaces Vite's defaults, so those are
+  // listed too.
+  ssr: { resolve: { conditions: ["@kvdb/source", "module", "node", "development|production"] } },
+  test: {
+    name: "dashboard-web",
+    include: ["test/**/*.test.ts"],
+  },
+});
+```
+
+### `apps/dashboard-web/package.json` (changed)
+
+`@kvdb/cli` and `@kvdb/server` added as dev dependencies, for the test only.
+
+```json
+{
+  "name": "@kvdb/dashboard-web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/copy-monaco.mjs && next dev",
+    "build": "node scripts/copy-monaco.mjs && next build",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@monaco-editor/react": "4.7.0",
+    "monaco-editor": "0.58.0",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "recharts": "3.11.3"
+  },
+  "devDependencies": {
+    "@kvdb/cli": "workspace:*",
+    "@kvdb/dashboard-api": "workspace:*",
+    "@kvdb/server": "workspace:*",
+    "@tailwindcss/postcss": "4.3.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "tailwindcss": "4.3.5"
+  }
+}
+```
+
+### `packages/server/src/index.ts` (changed)
+
+`COMMAND_NAMES` is exported, so the guide test can compare against the server's real command
+table.
+
+```ts
+export {
+  KVServer,
+  DEFAULT_HOST,
+  DEFAULT_PORT,
+  type MetricsReport,
+  type ServerOptions,
+} from "./server.js";
+export { COMMAND_NAMES } from "./commands.js";
+export { Histogram, type HistogramSnapshot } from "./histogram.js";
+export type { CommandMetrics, ServerMetricsSnapshot } from "./metrics.js";
+export type { ConnectionInfo } from "./connection.js";
+```
+
+## Results
+
+- **`pnpm check`:** format, lint, typecheck and **286 / 286 tests** (6 new). `pnpm build` is
+  green.
+- **Browser check** in headless Chrome against a real server and dashboard:
+  - focus lands on the close button when the panel opens;
+  - Try put `SET greeting hello` in the editor, Enter ran it (`OK`), the Keys tile went to 1;
+  - after 3.5 s of live updates, focus was still in the editor;
+  - the filter "del" left `DEL` and `COMPACT`;
+  - Esc closed the panel;
+  - after a reload the open panel was remembered;
+  - light, dark and a 420 px phone width all looked right;
+  - no console errors.
+- **Mutation checks**, both caught:
+  - delete the `METRICS` entry → 2 tests fail (server commands, console commands);
+  - change an example to `GTE does-not-exist` → the example test fails.
+
+## What building it taught us
+
+**1. A component that re-renders every second must not do work "on change".** Live dashboards
+re-render constantly. An effect keyed on `props`, an object that is new every render, runs every
+second. Here that would have stolen focus from the console while the user typed. Effects should
+depend on the specific stable values they use.
+
+**2. Documentation drifts unless something checks it.** Docs written once describe the code at
+that moment. Putting the guide's facts in data and testing them against the server means adding
+a command without documenting it fails CI, not a reader.
+
+**3. Small scroll details are visible.** `scrollIntoView` also scrolls the page behind a fixed
+panel. Nobody would file a bug, but the page jumped a little on every chapter click. Scrolling the
+container that actually needs to move fixes it.
+
+## Questions and answers
+
+**QG.1** _"Why does the dashboard read the 'guide open' setting in an effect instead of during
+the first render?"_
+
+_Answer:_ The page is pre-rendered to static HTML at build time, where `localStorage` doesn't
+exist. React's first render in the browser must produce the same HTML (hydration). If it read
+`localStorage` and opened the panel, the browser's first render would differ from the server's
+HTML: a hydration mismatch, which React reports and repairs by re-rendering. Rendering "closed"
+first and opening in an effect, which runs only in the browser after hydration, keeps both
+renders identical. The cost is a panel that appears a frame later, which no one notices.
+
+**QG.2** _"How do you keep documentation from going out of date?"_
+
+_Answer:_ Make the parts that can be checked into data, and check them in CI. The guide's list of
+commands is compared with the server's command table, and every example is run through the
+same tokenizer the console uses. A new server command, a renamed one, or an example with a typo
+or an unclosed quote fails the build. Prose can't be checked like that, so it stays short and
+describes design (append-only log, keydir, group commit) that changes rarely; numbers that do
+change (benchmarks) say how they were measured, so they can be re-measured.
+
+**QG.3** _"Why does 'Try' put the command in the editor instead of running it?"_
+
+_Answer:_ Safety and teaching. Some examples change or remove data (`DEL`, `COMPACT`); running
+them on one click would make it easy to lose data while just reading. And the point of the guide
+is to learn the language: seeing the exact line appear in the editor, then pressing Enter, is
+the same thing the user will do on their own next time. The guide marks commands that change
+data for the same reason.

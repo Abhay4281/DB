@@ -93,7 +93,7 @@ function useEditorTheme(): string {
  * order), Up and Down walk the history. Replies are shown as kvdb-cli shows them: labelled, with
  * unprintable bytes escaped. React puts them in the page as text, never as HTML.
  */
-export function Console() {
+export function Console(props: { onReady?: (insert: (text: string) => void) => void }) {
   const theme = useEditorTheme();
   const [entries, setEntries] = useState<Entry[]>([]);
   const history = useRef(new History());
@@ -130,6 +130,13 @@ export function Console() {
         column: editor.getModel()?.getLineMaxColumn(last) ?? 1,
       });
     };
+    // Hand the page a way to put text in the editor (the guide's "Try" buttons). It doesn't
+    // run: the user reads the command, then presses Enter.
+    props.onReady?.((text) => {
+      setText(text);
+      editor.focus();
+    });
+
     // Every key binding waits while the completion list is open: there Enter and the arrows
     // belong to the list.
     const precondition = "!suggestWidgetVisible";

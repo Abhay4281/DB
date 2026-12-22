@@ -84,8 +84,12 @@ node packages/cli/dist/main.js METRICS             # live counters and latency
 node apps/dashboard-api/dist/main.js               # dashboard: open http://127.0.0.1:7380
 ```
 
-The dashboard shows live traffic, latency, storage and segments, and has a command console. It
-listens on 127.0.0.1 only and has no login (ADR-0011). To work on the page with hot reload:
+The dashboard shows live traffic, latency, storage and segments, and has a command console. The
+**Guide** button (top left) opens _the kvdb book_: what kvdb is, every command with examples you
+can put in the console with one click, how it works inside, durability, performance, limits,
+what it doesn't do yet, and configuration. kvdb speaks Redis-style commands (`SET`, `GET`,
+`DEL`...), not SQL or MongoDB queries. The dashboard listens on 127.0.0.1 only and has no login
+(ADR-0011). To work on the page with hot reload:
 
 ```sh
 node apps/dashboard-api/dist/main.js --allow-origin http://localhost:3000

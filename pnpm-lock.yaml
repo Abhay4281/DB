@@ -100,9 +100,15 @@ importers:
         specifier: 3.11.3
         version: 3.11.3(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react-is@19.3.1)(react@19.3.1)(redux@5.0.1)
     devDependencies:
+      '@kvdb/cli':
+        specifier: workspace:*
+        version: link:../../packages/cli
       '@kvdb/dashboard-api':
         specifier: workspace:*
         version: link:../dashboard-api
+      '@kvdb/server':
+        specifier: workspace:*
+        version: link:../../packages/server
       '@tailwindcss/postcss':
         specifier: 4.3.5
         version: 4.3.5
