@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # Stage branches too, so a stage is checked (including its Docker image) before main.
+    branches: [main, "stage-*"]
   pull_request:
 
 jobs:
