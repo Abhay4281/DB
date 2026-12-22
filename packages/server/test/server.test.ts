@@ -265,15 +265,19 @@ describe("KVServer", () => {
     it("finishes the commands already received before closing", async () => {
       const { port, db, server } = await start({}, { sync: "always" });
       const raw = await connectRaw(port);
+      const n = 200;
       raw.socket.write(
-        Buffer.concat(Array.from({ length: 20 }, (_, i) => encodeCommand(["SET", `k${i}`, "v"]))),
+        Buffer.concat(Array.from({ length: n }, (_, i) => encodeCommand(["SET", `k${i}`, "v"]))),
       );
-      await waitUntil(() => (server.connections()[0]?.pending ?? 0) > 0);
+      // The first reply proves the server has received the batch; most of it is still queued.
+      // (Polling for `pending > 0` could miss the moment on a fast disk: all of it can finish
+      // between two polls, and the wait then times out.)
+      await raw.waitForReplies(1);
       await server.close();
 
       await raw.closed;
-      expect(raw.replies).toHaveLength(20);
-      for (let i = 0; i < 20; i++)
+      expect(raw.replies).toHaveLength(n);
+      for (let i = 0; i < n; i++)
         expect(await db.get(Buffer.from(`k${i}`))).toEqual(Buffer.from("v"));
     });
 

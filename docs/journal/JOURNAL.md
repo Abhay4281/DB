@@ -18873,6 +18873,37 @@ export type { ConnectionInfo } from "./connection.js";
   - delete the `METRICS` entry → 2 tests fail (server commands, console commands);
   - change an example to `GTE does-not-exist` → the example test fails.
 
+- **CI found an old flaky test.** On the push, one Ubuntu run timed out in Stage 5's
+  `close() finishes the commands already received`, while the run for `main` on the same commit
+  passed. The test polled every 5 ms for "the server has commands queued", but on a fast Linux
+  disk all 20 SETs could finish between two polls: the condition was never seen and the wait
+  timed out. The server was right; the test could miss the moment it waited for. Fix: wait for
+  the **first reply**, an event that can't be missed and proves the batch has arrived, and send
+  200 commands so most are still queued when `close()` runs. It passed 10 runs out of 10, and a
+  mutation that makes `close()` drop queued commands still fails it (2 replies of 200).
+
+The fixed test, in `packages/server/test/server.test.ts`:
+
+```ts
+it("finishes the commands already received before closing", async () => {
+  const { port, db, server } = await start({}, { sync: "always" });
+  const raw = await connectRaw(port);
+  const n = 200;
+  raw.socket.write(
+    Buffer.concat(Array.from({ length: n }, (_, i) => encodeCommand(["SET", `k${i}`, "v"]))),
+  );
+  // The first reply proves the server has received the batch; most of it is still queued.
+  // (Polling for `pending > 0` could miss the moment on a fast disk: all of it can finish
+  // between two polls, and the wait then times out.)
+  await raw.waitForReplies(1);
+  await server.close();
+
+  await raw.closed;
+  expect(raw.replies).toHaveLength(n);
+  for (let i = 0; i < n; i++) expect(await db.get(Buffer.from(`k${i}`))).toEqual(Buffer.from("v"));
+});
+```
+
 ## What building it taught us
 
 **1. A component that re-renders every second must not do work "on change".** Live dashboards
